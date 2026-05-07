@@ -53,6 +53,7 @@ from imbue.mngr_claude.claude_config import ClaudeEffortCalloutNotDismissedError
 from imbue.mngr_claude.claude_config import build_credential_sync_hooks_config
 from imbue.mngr_claude.claude_config import build_readiness_hooks_config
 from imbue.mngr_claude.claude_config import encode_claude_project_dir_name
+from imbue.mngr_claude.hookspecs import ClaudeExtraSettingsContribution
 from imbue.mngr_claude.plugin import ClaudeAgent
 from imbue.mngr_claude.plugin import ClaudeAgentConfig
 from imbue.mngr_claude.plugin import CostThresholdDialogIndicator
@@ -62,6 +63,7 @@ from imbue.mngr_claude.plugin import _build_install_command_hint
 from imbue.mngr_claude.plugin import _build_settings_json
 from imbue.mngr_claude.plugin import _check_settings_local_gitignored
 from imbue.mngr_claude.plugin import _claude_json_has_primary_api_key
+from imbue.mngr_claude.plugin import _gather_claude_extra_settings
 from imbue.mngr_claude.plugin import _generate_installed_plugins_content
 from imbue.mngr_claude.plugin import _generate_known_marketplaces_content
 from imbue.mngr_claude.plugin import _get_claude_version
@@ -3707,6 +3709,94 @@ def test_build_settings_json_local_context_no_flags() -> None:
     assert "skipDangerousModePermissionPrompt" in data
     # Local (attended) context does not force fastMode
     assert "fastMode" not in data
+
+
+_HOOKIMPL = pluggy.HookimplMarker("mngr")
+
+
+class _FakeExtraSettingsPlugin:
+    @staticmethod
+    @_HOOKIMPL
+    def claude_extra_per_agent_settings(
+        mngr_ctx: MngrContext,
+        source_settings: dict[str, object],
+        agent_state_dir: Path,
+        is_local: bool,
+    ) -> ClaudeExtraSettingsContribution | None:
+        if not is_local:
+            return None
+        return ClaudeExtraSettingsContribution(
+            statusline_command="echo wrapped",
+            env={"FOO": "bar"},
+        )
+
+
+def test_build_settings_json_applies_extra_settings_contribution() -> None:
+    """_build_settings_json should merge a contribution's statusLine and env into settings.json."""
+    ctx = ProvisioningContext(is_unattended=False)
+    config = ClaudeAgentConfig(check_installation=False)
+    contribution = ClaudeExtraSettingsContribution(
+        statusline_command="echo wrapped",
+        env={"FOO": "bar"},
+    )
+    content = _build_settings_json(
+        Path.home() / ".claude",
+        config,
+        ctx,
+        sync_local=False,
+        extra_contributions=(contribution,),
+    )
+    data = json.loads(content)
+    assert data["statusLine"] == {"type": "command", "command": "echo wrapped"}
+    assert data["env"]["FOO"] == "bar"
+
+
+def test_build_settings_json_overwrites_user_statusline(tmp_path: Path) -> None:
+    """When the user has an existing statusLine, the contribution must overwrite it.
+
+    The pre-existing user command is the hookimpl's responsibility to capture
+    into the contribution's env (e.g. MNGR_USER_STATUSLINE_CMD); _build_settings_json
+    just installs the wrapper.
+    """
+    # Plant a user-side settings.json with a pre-existing statusLine
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.json").write_text(
+        json.dumps({"statusLine": {"type": "command", "command": "/path/to/user.sh"}})
+    )
+    ctx = ProvisioningContext(is_unattended=False)
+    config = ClaudeAgentConfig(check_installation=False)
+    contribution = ClaudeExtraSettingsContribution(
+        statusline_command="echo wrapped",
+        env={"MNGR_USER_STATUSLINE_CMD": "/path/to/user.sh"},
+    )
+    content = _build_settings_json(
+        claude_dir,
+        config,
+        ctx,
+        sync_local=True,
+        extra_contributions=(contribution,),
+    )
+    data = json.loads(content)
+    assert data["statusLine"] == {"type": "command", "command": "echo wrapped"}
+    assert data["env"]["MNGR_USER_STATUSLINE_CMD"] == "/path/to/user.sh"
+
+
+def test_gather_claude_extra_settings_skips_remote_hosts(temp_mngr_ctx: MngrContext, tmp_path: Path) -> None:
+    """The _FakeExtraSettingsPlugin returns None when is_local=False, exercising the remote-skip path."""
+    temp_mngr_ctx.pm.register(_FakeExtraSettingsPlugin)
+    try:
+        local = _gather_claude_extra_settings(
+            temp_mngr_ctx, source_settings={}, agent_state_dir=tmp_path, is_local=True
+        )
+        remote = _gather_claude_extra_settings(
+            temp_mngr_ctx, source_settings={}, agent_state_dir=tmp_path, is_local=False
+        )
+        assert len(local) == 1
+        assert local[0].statusline_command == "echo wrapped"
+        assert remote == ()
+    finally:
+        temp_mngr_ctx.pm.unregister(_FakeExtraSettingsPlugin)
 
 
 # =============================================================================
