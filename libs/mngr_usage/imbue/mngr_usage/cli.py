@@ -125,12 +125,16 @@ def _format_duration(seconds: int) -> str:
 
 @pure
 def _format_human_line(window_label: str, window: WindowSnapshot, now: int) -> str:
-    """Render one window's status as a single human-readable line."""
-    parts = [f"{window_label}:"]
-    if window.used_percentage is not None:
-        parts.append(f"{window.used_percentage:.0f}% used,")
-    else:
-        parts.append("no data,")
+    """Render one window's status as a single human-readable line.
+
+    When ``used_percentage`` is missing the "resets in ..." suffix would
+    render as misleading filler (the reset timestamp on its own is not
+    actionable without a usage number, and "resets in now" is just noise),
+    so we collapse the line to a bare "no data" instead.
+    """
+    if window.used_percentage is None:
+        return f"{window_label}: no data"
+    parts = [f"{window_label}: {window.used_percentage:.0f}% used,"]
     if window.resets_at is not None:
         seconds_until = max(0, window.resets_at - now)
         parts.append(f"resets in {_format_duration(seconds_until)}")
@@ -323,10 +327,11 @@ CommandHelpMetadata(
     description="""Reports Claude Code's rolling 5-hour, 7-day, and overage quota windows.
 
 The data is sourced from the JSON snapshot Claude Code feeds to its statusline
-on every render; a small shim installed in each per-agent settings.json
-captures it into a shared cache under your profile_dir. `mngr usage` is purely
-a reader -- the cache is populated by interactive Claude sessions as a side
-effect of normal use, with no API cost.""",
+on every render; a small shim installed at each agent's
+<work_dir>/.claude/settings.local.json captures it into a shared cache under
+your profile_dir. `mngr usage` is purely a reader -- the cache is populated by
+interactive Claude sessions as a side effect of normal use, with no API
+cost.""",
     examples=(
         ("Show current usage", "mngr usage"),
         ("Treat the cache as stale after 60s (warning only)", "mngr usage --max-age 60"),
