@@ -12,8 +12,8 @@ from imbue.mngr.config.data_types import MngrContext
 from imbue.mngr.config.plugin_registry import register_plugin_config
 from imbue.mngr_claude.hookspecs import ClaudeExtraSettingsContribution
 from imbue.mngr_usage import resources as _usage_resources
+from imbue.mngr_usage.cli import cache_path
 from imbue.mngr_usage.cli import usage
-from imbue.mngr_usage.data_types import CACHE_RELATIVE_PATH
 from imbue.mngr_usage.data_types import UsagePluginConfig
 
 register_plugin_config("usage", UsagePluginConfig)
@@ -23,14 +23,15 @@ _STATUSLINE_SHIM_SCRIPT = "claude_statusline.sh"
 
 
 def _format_statusline_command(agent_state_dir: Path) -> str:
-    """Build the shell snippet that Claude Code's statusLine.command runs.
+    """Return the shell-quoted statusline shim path for settings.json's statusLine.command.
 
-    Sets up env vars pointing at the agent's commands dir and the shared cache,
-    then execs the statusline shim. The shim handles both writing to the cache
-    and forwarding the payload to MNGR_USER_STATUSLINE_CMD if set.
+    All env vars the shim needs (MNGR_RATE_LIMITS_WRITER, MNGR_RATE_LIMITS_CACHE,
+    MNGR_PROFILE_DIR, MNGR_USER_STATUSLINE_CMD) are populated through
+    settings.json's `env` block, so the command itself is just the shim path
+    (no inline env prefix, no chained commands).
     """
     state_dir = shlex.quote(str(agent_state_dir))
-    return f"MNGR_AGENT_STATE_DIR={state_dir} {state_dir}/commands/{_STATUSLINE_SHIM_SCRIPT}"
+    return f"{state_dir}/commands/{_STATUSLINE_SHIM_SCRIPT}"
 
 
 def _extract_user_statusline_command(source_settings: dict[str, Any]) -> str | None:
@@ -81,10 +82,9 @@ def claude_extra_per_agent_settings(
     if not is_local:
         return None
 
-    cache_path = mngr_ctx.profile_dir / CACHE_RELATIVE_PATH
     env: dict[str, str] = {
         "MNGR_RATE_LIMITS_WRITER": str(agent_state_dir / "commands" / _RATE_LIMITS_WRITER_SCRIPT),
-        "MNGR_RATE_LIMITS_CACHE": str(cache_path),
+        "MNGR_RATE_LIMITS_CACHE": str(cache_path(mngr_ctx)),
         "MNGR_PROFILE_DIR": str(mngr_ctx.profile_dir),
     }
     user_cmd = _extract_user_statusline_command(source_settings)

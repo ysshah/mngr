@@ -412,32 +412,32 @@ def _rewrite_installed_plugins_paths(content: str, source_claude_dir: Path, targ
     return json.dumps(data, indent=2) + "\n"
 
 
-def _read_source_claude_settings(source_claude_dir: Path) -> dict[str, Any]:
-    """Parse ~/.claude/settings.json into a dict, returning {} if missing or corrupt."""
+def _read_source_claude_settings(source_claude_dir: Path) -> dict[str, Any] | None:
+    """Parse ~/.claude/settings.json into a dict.
+
+    Returns None when the file is missing, corrupt, or not a JSON object -- in
+    those cases callers should fall back to defaults. An empty-but-valid ``{}``
+    returns an empty dict (distinguishable from None) so callers can honour the
+    user's choice not to override anything.
+    """
     source = source_claude_dir / "settings.json"
     if not source.exists():
-        return {}
+        return None
     try:
         loaded = json.loads(source.read_text())
     except json.JSONDecodeError:
-        logger.warning("Corrupt settings.json at {}, treating as empty", source)
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
+        logger.warning("Corrupt settings.json at {}, treating as missing", source)
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def _gather_claude_extra_settings(
-    mngr_ctx: MngrContext | None,
+    mngr_ctx: MngrContext,
     source_settings: dict[str, Any],
     agent_state_dir: Path,
     is_local: bool,
 ) -> tuple[ClaudeExtraSettingsContribution, ...]:
-    """Call the claude_extra_per_agent_settings hook and return non-None contributions.
-
-    Returns an empty tuple if mngr_ctx is None (e.g. in deploy / test paths that
-    skip plugin invocation).
-    """
-    if mngr_ctx is None:
-        return ()
+    """Call the claude_extra_per_agent_settings hook and return non-None contributions."""
     raw = mngr_ctx.pm.hook.claude_extra_per_agent_settings(
         mngr_ctx=mngr_ctx,
         source_settings=source_settings,
@@ -453,6 +453,7 @@ def _build_settings_json(
     ctx: ProvisioningContext,
     sync_local: bool,
     extra_contributions: Sequence[ClaudeExtraSettingsContribution] = (),
+    parsed_source_settings: dict[str, Any] | None = None,
 ) -> str:
     """Build settings.json content for per-agent config dirs.
 
@@ -465,11 +466,25 @@ def _build_settings_json(
     pre-existing command should already be captured into the contribution's
     env block by the contributing plugin's hookimpl), and its ``env`` entries
     merge into ``settings.json``'s env block.
-    """
-    source_settings = _read_source_claude_settings(source_claude_dir)
 
-    if sync_local and source_settings:
-        data: dict[str, Any] = dict(source_settings)
+    ``parsed_source_settings`` lets callers that have already parsed
+    ``source_claude_dir / "settings.json"`` (e.g. to feed the
+    ``claude_extra_per_agent_settings`` hook) reuse the parse rather than
+    paying for a second disk read + json.loads. Pass ``None`` (the default)
+    to have this function parse the file itself; in that case
+    ``source_claude_dir`` is read from disk when ``sync_local`` is True.
+    """
+    if sync_local:
+        source_settings = (
+            parsed_source_settings
+            if parsed_source_settings is not None
+            else _read_source_claude_settings(source_claude_dir)
+        )
+        # Honour an empty-but-valid {} settings.json as an explicit empty base; only
+        # fall back to defaults when the source file is missing or corrupt (None).
+        data: dict[str, Any] = (
+            dict(source_settings) if source_settings is not None else _generate_claude_home_settings()
+        )
     else:
         data = _generate_claude_home_settings()
     data.update(compute_settings_json_flags(ctx))
@@ -482,6 +497,12 @@ def _build_settings_json(
             env_block = data.setdefault("env", {})
             if isinstance(env_block, dict):
                 env_block.update(contribution.env)
+            else:
+                logger.warning(
+                    "settings.json env block is not a dict (got {}); dropping plugin-contributed env keys: {}",
+                    type(env_block).__name__,
+                    sorted(contribution.env.keys()),
+                )
 
     return json.dumps(data, indent=2) + "\n"
 
@@ -1100,13 +1121,6 @@ def _resolve_plugins_dir_sentinel(host: OnlineHostInterface) -> None:
             known_marketplaces_path.write_text(rewritten)
 
 
-def _load_claude_resource_script(filename: str) -> str:
-    """Load a resource script from the mngr_claude resources package."""
-    resource_files = importlib.resources.files(_claude_resources)
-    script_path = resource_files.joinpath(filename)
-    return script_path.read_text()
-
-
 def _load_resource_script_from_module(module: types.ModuleType, filename: str) -> str:
     """Load a resource script from any plugin's resource module."""
     resource_files = importlib.resources.files(module)
@@ -1653,14 +1667,6 @@ class ClaudeAgent(BaseAgent[ClaudeAgentConfig]):
         Interactive and auto-approve runs skip these checks because
         provision() will handle them.
         """
-        if options.transfer_mode == TransferMode.GIT_WORKTREE:
-            if not host.is_local:
-                raise PluginMngrError(
-                    "Git worktree transfer mode is not supported on remote hosts.\n"
-                    "Claude trust extension requires local filesystem access. "
-                    "Use --transfer=git-mirror instead."
-                )
-
         config = self.agent_config
 
         # Validate dialogs for non-interactive local runs so we fail early with
@@ -1854,6 +1860,7 @@ class ClaudeAgent(BaseAgent[ClaudeAgentConfig]):
         options: CreateAgentOptions,
         mngr_ctx: MngrContext,
         extra_contributions: Sequence[ClaudeExtraSettingsContribution] = (),
+        parsed_source_settings: dict[str, Any] | None = None,
     ) -> None:
         """Create and populate the per-agent Claude config directory.
 
@@ -1862,6 +1869,11 @@ class ClaudeAgent(BaseAgent[ClaudeAgentConfig]):
         2. Generate all file contents (.claude.json, settings.json, installed_plugins.json)
         3. Transfer directories (symlink/rsync) and set up credentials
         4. Stage generated files to temp dir and copy to config_dir
+
+        ``parsed_source_settings`` is forwarded to ``_build_settings_json`` so
+        that callers which already parsed ``~/.claude/settings.json`` (e.g.
+        to feed the ``claude_extra_per_agent_settings`` hook) avoid a second
+        disk read of the same file.
         """
         config = self.agent_config
         config_dir = self.get_claude_config_dir()
@@ -1922,6 +1934,7 @@ class ClaudeAgent(BaseAgent[ClaudeAgentConfig]):
             ctx,
             sync_local=config.sync_home_settings,
             extra_contributions=extra_contributions,
+            parsed_source_settings=parsed_source_settings,
         )
 
         generated_files: dict[Path, str] = {
@@ -1998,13 +2011,18 @@ class ClaudeAgent(BaseAgent[ClaudeAgentConfig]):
         with mngr_ctx.concurrency_group.make_concurrency_group("claude_provisioning") as concurrency_group:
             config = self.agent_config
 
-            # Gather plugin contributions once, then thread the result through both
-            # _setup_per_agent_config_dir (settings.json overlay) and
-            # _provision_background_scripts (resource scripts) so the hook isn't
-            # invoked twice per agent.
+            # Parse ~/.claude/settings.json once, then feed it both to the
+            # claude_extra_per_agent_settings hook and to _build_settings_json
+            # (via _setup_per_agent_config_dir). Gather plugin contributions
+            # once and thread them through _setup_per_agent_config_dir
+            # (settings.json overlay) and _provision_background_scripts
+            # (resource scripts) so the hook isn't invoked twice per agent.
+            parsed_source_settings = _read_source_claude_settings(get_user_claude_config_dir())
             extra_contributions = _gather_claude_extra_settings(
                 mngr_ctx,
-                _read_source_claude_settings(get_user_claude_config_dir()),
+                # Coerce None (missing/corrupt source) to an empty dict so the
+                # hookspec's source_settings: dict[str, Any] contract holds.
+                parsed_source_settings or {},
                 self._get_agent_dir(),
                 is_local=host.is_local,
             )
@@ -2090,7 +2108,9 @@ class ClaudeAgent(BaseAgent[ClaudeAgentConfig]):
                 self._transfer_source_plugin_data(host, options.source_agent_state_dir)
 
             # Set up per-agent config directory (for both local and remote hosts)
-            self._setup_per_agent_config_dir(host, options, mngr_ctx, extra_contributions)
+            self._setup_per_agent_config_dir(
+                host, options, mngr_ctx, extra_contributions, parsed_source_settings=parsed_source_settings
+            )
 
             # Configure readiness hooks (for both local and remote hosts)
             self._configure_agent_hooks(host)
