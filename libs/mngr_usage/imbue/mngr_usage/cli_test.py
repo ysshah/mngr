@@ -13,13 +13,13 @@ from click.testing import CliRunner
 
 from imbue.mngr.config.consts import ROOT_CONFIG_FILENAME
 from imbue.mngr_usage.cli import _build_render_model
+from imbue.mngr_usage.cli import _collapse_by_source
 from imbue.mngr_usage.cli import _flatten_primary_for_template
 from imbue.mngr_usage.cli import _format_duration
 from imbue.mngr_usage.cli import _format_human_line
 from imbue.mngr_usage.cli import _format_reset_phrase
 from imbue.mngr_usage.cli import _gather_snapshots
 from imbue.mngr_usage.cli import _parse_max_age
-from imbue.mngr_usage.cli import _pick_freshest
 from imbue.mngr_usage.cli import _read_last_event
 from imbue.mngr_usage.cli import _snapshot_from_event
 from imbue.mngr_usage.cli import usage
@@ -234,21 +234,20 @@ def _snap(name: str = "x", at: int = 1000, percentage: float | None = 50.0) -> U
     )
 
 
-def test_pick_freshest_returns_none_for_empty() -> None:
-    assert _pick_freshest([]) is None
+def test_collapse_by_source_picks_freshest_per_source() -> None:
+    """Multiple agents writing to the same source should collapse to the freshest."""
+    older_claude = _snap(name="claude", at=1000, percentage=10.0)
+    newer_claude = _snap(name="claude", at=2000, percentage=20.0)
+    only_opencode = _snap(name="opencode", at=1500, percentage=30.0)
+    result = _collapse_by_source([older_claude, newer_claude, only_opencode])
+    assert {s.source_name for s in result} == {"claude", "opencode"}
+    claude_snap = next(s for s in result if s.source_name == "claude")
+    assert claude_snap.updated_at == 2000
+    assert claude_snap.windows["five_hour"].used_percentage == 20.0
 
 
-def test_pick_freshest_picks_largest_updated_at() -> None:
-    a = _snap(name="a", at=1000)
-    b = _snap(name="b", at=2000)
-    assert _pick_freshest([a, b]) == b
-    assert _pick_freshest([b, a]) == b
-
-
-def test_pick_freshest_tiebreaks_by_source_name() -> None:
-    a = _snap(name="a", at=1000)
-    z = _snap(name="z", at=1000)
-    assert _pick_freshest([a, z]) == z
+def test_collapse_by_source_returns_empty_for_empty_input() -> None:
+    assert _collapse_by_source([]) == []
 
 
 def test_render_model_marks_past_reset_as_stale() -> None:
@@ -281,7 +280,10 @@ def test_render_model_fresh() -> None:
     assert model.is_stale is False
 
 
-def test_flatten_for_template_uses_window_keys() -> None:
+def test_flatten_for_template_emits_only_present_windows() -> None:
+    """Format-template flat dict reflects only the windows the writer actually
+    emitted. Absent windows produce no template keys -- that's the writer's
+    responsibility to populate, not mngr_usage's to synthesize."""
     snapshot = UsageSnapshot(
         source_name="claude",
         updated_at=900,
@@ -294,7 +296,9 @@ def test_flatten_for_template_uses_window_keys() -> None:
     assert flat["five_hour.resets_at"] == "1500"
     assert flat["five_hour.seconds_until_reset"] == "500"
     assert flat["five_hour.is_present"] == "true"
-    assert flat["seven_day.is_present"] == "false"
+    # seven_day was not emitted by the writer, so no seven_day.* keys exist.
+    assert "seven_day.is_present" not in flat
+    assert "seven_day.used_percentage" not in flat
 
 
 # =============================================================================
@@ -331,12 +335,13 @@ def test_usage_command_human_format(
             # Timestamp in the future so the snapshot won't be stale-by-age in the test
             "timestamp": "2056-05-08T10:00:00.000000000Z",
             "rate_limits": {
-                "five_hour": {"used_percentage": 73.4, "resets_at": 9_999_999_999_999},
+                "five_hour": {"used_percentage": 73.4, "resets_at": 9_999_999_999_999, "label": "5h"},
             },
         },
     )
     result = cli_runner.invoke(usage, ["--max-age", "300"], obj=plugin_manager, catch_exceptions=False)
     assert result.exit_code == 0, result.output
+    # Writer emitted label="5h", so the line uses "5h:" rather than the literal key.
     assert "5h:" in result.output
     assert "73% used" in result.output
 
@@ -366,7 +371,8 @@ def test_usage_command_json_format(
     assert payload["sources"][0]["source"] == "claude"
     assert payload["sources"][0]["five_hour"]["used_percentage"] == 12.3
     assert payload["sources"][0]["five_hour"]["is_present"] is True
-    assert payload["sources"][0]["seven_day"]["is_present"] is False
+    # seven_day was not emitted by the writer, so it doesn't appear in the JSON either.
+    assert "seven_day" not in payload["sources"][0]
 
 
 def test_usage_command_format_template(
@@ -446,8 +452,10 @@ def test_usage_command_picks_freshest_across_agents(
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output.strip())
     # Both events share source_name="claude" since they live under .../events/claude/...
-    # so the sources list collapses to two entries with the same source name. The
-    # freshest-first sort puts the newer event's data first.
+    # _collapse_by_source keeps only the freshest per source, so we see exactly one
+    # entry and its data is the newer event's.
+    assert len(payload["sources"]) == 1
+    assert payload["sources"][0]["source"] == "claude"
     assert payload["sources"][0]["five_hour"]["used_percentage"] == 99.0
 
 
