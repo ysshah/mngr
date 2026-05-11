@@ -22,6 +22,7 @@ from imbue.imbue_common.logging import log_span
 from imbue.imbue_common.model_update import to_update
 from imbue.imbue_common.mutable_model import MutableModel
 from imbue.imbue_common.pure import pure
+from imbue.mngr.agents.agent_registry import list_registered_agent_types
 from imbue.mngr.api.agent_addr import AgentAddress
 from imbue.mngr.api.agent_addr import parse_agent_address
 from imbue.mngr.api.connect import connect_to_agent
@@ -157,20 +158,41 @@ def _split_address_and_target_path(raw: str) -> tuple[str, Path | None]:
     return address_part, path
 
 
-@pure
 def _resolve_agent_type_name(
     type_flag: str | None,
+    is_type_explicit: bool,
     positional_agent_type: str | None,
-) -> str | None:
+) -> str:
     """Resolve the agent type name from CLI options.
 
-    Shared logic for both the early headless detection path and the full
-    _parse_agent_opts path. Returns the resolved type name, or None when
-    neither --type nor positional agent type is set (caller defaults to "claude").
+    Called once from create() before headless detection; the resolved
+    value is then forwarded to _parse_agent_opts so both paths agree on
+    a single agent type.
 
-    Precedence: --type flag > positional argument.
+    ``type_flag`` is ``opts.type`` -- the value of ``--type`` after CLI,
+    config (``[commands.create]``), and template (``[create_templates.X]``)
+    resolution. ``--type`` has no click-side default, so a value of None
+    means nothing was supplied anywhere. ``is_type_explicit`` is True only
+    when the user passed ``--type`` on the command line.
+
+    Precedence:
+      1. an explicitly-set ``--type`` flag (``is_type_explicit`` is True),
+      2. otherwise the positional agent type if given,
+      3. otherwise ``type_flag`` (i.e. the value supplied by config/template).
+
+    Raises UserInputError if none of the three sources supplied a value.
     """
-    return type_flag if type_flag is not None else positional_agent_type
+    if not is_type_explicit and positional_agent_type is not None:
+        return positional_agent_type
+    if type_flag is None:
+        registered = list_registered_agent_types()
+        registered_hint = f" Registered agent types: {', '.join(registered)}." if registered else ""
+        raise UserInputError(
+            "No agent type provided. Pass --type <name>, give a positional AGENT_TYPE, "
+            "or set a default with: mngr config set commands.create.type <name> --scope user "
+            "(or re-run scripts/install.sh)." + registered_hint
+        )
+    return type_flag
 
 
 def _resolve_or_generate_agent_name(address: AgentAddress, opts: CreateCliOptions) -> AgentName:
@@ -200,7 +222,7 @@ _HEADLESS_INCOMPATIBLE_BOOLEAN_PAIR_FLAGS: tuple[tuple[str, Callable[[CreateCliO
     ("reconnect", lambda o: o.reconnect, "--reconnect"),
     ("reuse", lambda o: o.reuse, "--reuse"),
     ("update", lambda o: o.update, "--update"),
-    ("start_on_boot", lambda o: bool(o.start_on_boot), "--start-on-boot"),
+    ("start_on_boot", lambda o: o.start_on_boot, "--start-on-boot"),
 )
 
 
@@ -335,7 +357,16 @@ class _CreateCommand(click.Command):
     show_default=True,
     help="Auto-generated name style",
 )
-@optgroup.option("--type", help="Which type of agent to run [default: claude]")
+@optgroup.option(
+    "--type",
+    default=None,
+    help=(
+        "Which type of agent to run. If not given, falls back to "
+        "[commands.create] type in your user settings. Set with: "
+        "mngr config set commands.create.type <name> --scope user "
+        "(or re-run scripts/install.sh)."
+    ),
+)
 # FOLLOWUP: hmm... I wonder if the name of this should be changed to something more like "window" to be more closely aligned with the tmux primitive it actually creates...
 #  more generally, we probably need to do a pass at refining *all* of these option names...
 @optgroup.option(
@@ -461,7 +492,7 @@ class _CreateCommand(click.Command):
     "--worktree-base-folder",
     default=None,
     type=click.Path(),
-    help="Base folder for git worktrees [default: ~/.mngr/worktrees/]",
+    help="Base folder for git worktrees [default: <host_dir>/worktrees]",
 )
 @optgroup.group("Environment Variables")
 @optgroup.option("--env", multiple=True, help="Set environment variable KEY=VALUE")
@@ -509,7 +540,11 @@ class _CreateCommand(click.Command):
 )
 @optgroup.option("--activity-sources", help="Activity sources for idle detection (comma-separated)")
 @optgroup.option(
-    "--start-on-boot/--no-start-on-boot", "start_on_boot", default=None, help="Restart on host boot [default: no]"
+    "--start-on-boot/--no-start-on-boot",
+    "start_on_boot",
+    default=False,
+    show_default=True,
+    help="Restart on host boot",
 )
 @optgroup.group("Connection Options")
 @optgroup.option(
@@ -606,9 +641,11 @@ def create(ctx: click.Context, **kwargs) -> None:
             raise UserInputError("--update requires --reuse. Use --reuse --update together.")
 
         # Validate conflicting agent types early (before the headless path
-        # returns). This is the single check; _parse_agent_opts uses the
-        # shared _resolve_agent_type_name helper which assumes no conflict.
-        if opts.positional_agent_type and opts.type and opts.type != opts.positional_agent_type:
+        # returns). This is the single check; the resolution helper below
+        # (and _parse_agent_opts, which receives the resolved value) assume
+        # no conflict.
+        is_type_explicit = is_param_explicit(ctx, "type")
+        if opts.positional_agent_type and is_type_explicit and opts.type != opts.positional_agent_type:
             raise UserInputError(
                 f"Conflicting agent types: positional argument says '{opts.positional_agent_type}' "
                 f"but --type says '{opts.type}'. Use one or the other."
@@ -617,8 +654,8 @@ def create(ctx: click.Context, **kwargs) -> None:
         # Detect headless agent types and enforce the --foreground flag.
         # --foreground is required for headless types (makes the behavior explicit)
         # and rejected for non-headless types (it doesn't apply).
-        resolved_agent_type = _resolve_agent_type_name(opts.type, opts.positional_agent_type)
-        is_headless = resolved_agent_type is not None and is_streaming_headless_agent_type(resolved_agent_type)
+        resolved_agent_type = _resolve_agent_type_name(opts.type, is_type_explicit, opts.positional_agent_type)
+        is_headless = is_streaming_headless_agent_type(resolved_agent_type)
 
         if is_headless and not opts.foreground:
             raise UserInputError(
@@ -626,13 +663,11 @@ def create(ctx: click.Context, **kwargs) -> None:
                 f"Use --foreground to run it (streams output and auto-destroys when done)."
             )
         if opts.foreground and not is_headless:
-            type_desc = f"'{resolved_agent_type}'" if resolved_agent_type else "'claude' (default)"
             raise UserInputError(
-                f"--foreground is only valid with headless agent types, but {type_desc} is not headless."
+                f"--foreground is only valid with headless agent types, but '{resolved_agent_type}' is not headless."
             )
 
         if is_headless:
-            assert resolved_agent_type is not None
             _reject_incompatible_headless_flags(ctx, resolved_agent_type, opts)
 
         # Collect plugin-registered CLI params so they can be merged into plugin_data.
@@ -649,7 +684,7 @@ def create(ctx: click.Context, **kwargs) -> None:
         # the same way for both. The fork is what happens afterwards: a
         # headless agent is streamed and destroyed; an interactive agent
         # is connected to and the command returns after finish.
-        create_result, connection_opts = _create_agent(mngr_ctx, output_opts, opts, setup)
+        create_result, connection_opts = _create_agent(mngr_ctx, output_opts, opts, setup, resolved_agent_type)
 
         if is_headless:
             _stream_and_destroy_headless_agent(create_result, output_opts)
@@ -763,6 +798,7 @@ def _create_agent(
     output_opts: OutputOptions,
     opts: CreateCliOptions,
     setup: _CreateSetup,
+    resolved_agent_type: str,
 ) -> tuple[CreateAgentResult, ConnectionOptions]:
     """Parse opts, resolve host, create agent."""
     address = setup.address
@@ -803,6 +839,7 @@ def _create_agent(
         source_agent_state_dir=source_agent_state_dir,
         mngr_ctx=mngr_ctx,
         target_path=setup.target_path,
+        resolved_agent_type=resolved_agent_type,
     )
 
     # Merge plugin-registered CLI params into plugin_data so plugin hooks can access them
@@ -1428,6 +1465,7 @@ def _parse_agent_opts(
     initial_message: str | None,
     source_location: HostLocation,
     mngr_ctx: MngrContext,
+    resolved_agent_type: str,
     source_agent_state_dir: Path | None = None,
     target_path: Path | None = None,
 ) -> tuple[CreateAgentOptions, bool]:
@@ -1505,10 +1543,8 @@ def _parse_agent_opts(
 
     # target_path comes from :PATH in the address or --target-path (merged upstream)
 
-    # Determine agent type using the shared resolution logic.
-    # Conflicting types are already validated in the create() entry point.
+    # Agent type is resolved in the create() entry point and passed in.
     resolved_agent_args = opts.agent_args
-    resolved_agent_type = _resolve_agent_type_name(opts.type, opts.positional_agent_type)
 
     is_clone = source_agent_state_dir is not None
 
@@ -1517,7 +1553,7 @@ def _parse_agent_opts(
 
     agent_opts = CreateAgentOptions(
         agent_id=AgentId(opts.id) if opts.id else None,
-        agent_type=AgentTypeName(resolved_agent_type) if resolved_agent_type else None,
+        agent_type=AgentTypeName(resolved_agent_type),
         name=parsed_agent_name,
         additional_commands=tuple(NamedCommand.from_string(c) for c in opts.extra_window),
         agent_args=resolved_agent_args,
