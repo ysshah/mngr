@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
+from datetime import timezone
 from pathlib import Path
 from typing import Any
 
@@ -257,6 +259,9 @@ def test_render_model_marks_past_reset_as_stale() -> None:
         windows={"five_hour": WindowSnapshot(used_percentage=11.0, resets_at=900)},
     )
     model = _build_render_model(snapshot, max_age=300, now=1000)
+    # Age=1 (<300) so only the past-reset cause should fire.
+    assert model.has_past_reset is True
+    assert model.is_age_stale is False
     assert model.is_stale is True
 
 
@@ -267,6 +272,9 @@ def test_render_model_age_stale() -> None:
         windows={"five_hour": WindowSnapshot(used_percentage=11.0, resets_at=2000)},
     )
     model = _build_render_model(snapshot, max_age=300, now=1000)
+    # Reset is in the future so only the age cause should fire.
+    assert model.is_age_stale is True
+    assert model.has_past_reset is False
     assert model.is_stale is True
 
 
@@ -277,6 +285,8 @@ def test_render_model_fresh() -> None:
         windows={"five_hour": WindowSnapshot(used_percentage=11.0, resets_at=2000)},
     )
     model = _build_render_model(snapshot, max_age=300, now=1000)
+    assert model.is_age_stale is False
+    assert model.has_past_reset is False
     assert model.is_stale is False
 
 
@@ -457,6 +467,39 @@ def test_usage_command_picks_freshest_across_agents(
     assert len(payload["sources"]) == 1
     assert payload["sources"][0]["source"] == "claude"
     assert payload["sources"][0]["five_hour"]["used_percentage"] == 99.0
+
+
+def test_usage_command_uses_reset_specific_warning_when_window_just_reset(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    temp_host_dir: Path,
+    cli_profile_dir: Path,
+) -> None:
+    """Regression: when a snapshot is fresh but a window already reset, the
+    warning should call out the reset specifically (not say "snapshot last
+    updated now ago"). The age-based warning fires only when the snapshot
+    itself is stale by age."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    _plant_event(
+        temp_host_dir,
+        "agent-aaa",
+        {
+            "source": "claude/rate_limits",
+            "type": "rate_limit_snapshot",
+            "event_id": "evt-fresh",
+            "timestamp": now_iso,
+            "rate_limits": {
+                "five_hour": {"used_percentage": 37.0, "resets_at": 1000, "label": "5h"},
+            },
+        },
+    )
+    result = cli_runner.invoke(usage, ["--max-age", "300"], obj=plugin_manager, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    # Age warning is gone (snapshot was just written).
+    assert "snapshot last updated" not in result.output
+    assert "now ago" not in result.output
+    # Reset-specific warning fires instead.
+    assert "a window already reset" in result.output
 
 
 def test_usage_command_human_format_multi_source(
