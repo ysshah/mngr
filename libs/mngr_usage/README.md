@@ -14,10 +14,10 @@ disk and renders whatever it finds.
 This package contains:
 
 - The `mngr usage` CLI command and its rendering helpers.
-- The `UsageSnapshot` and `WindowSnapshot` data types.
+- The `UsageSnapshot`, `WindowSnapshot`, and `CostSnapshot` data types.
 
 Discovery is by path convention. The CLI walks
-`<host_dir>/agents/*/events/<source>/rate_limits/events.jsonl` (the same shape
+`<host_dir>/agents/*/events/<source>/usage/events.jsonl` (the same shape
 `mngr transcript` uses for `events/<source>/common_transcript/...`), reads the
 last event from each file, and renders the freshest snapshot per `<source>`.
 The `<source>` segment is free-form -- whatever the writer plugin chose.
@@ -32,19 +32,50 @@ human output and as an entry in the JSON `sources` array.
 - `mngr usage --format jsonl`
 - `mngr usage --format '5h:{five_hour.used_percentage}%/{seven_day.used_percentage}%'`
 
+## Waiting on a predicate
+
+`mngr usage wait --until <CEL>` blocks until at least one source's CEL
+context satisfies every `--until` expression, then exits 0. Composable with
+shell:
+
+```
+mngr usage wait --until 'five_hour.elapsed_percentage > 75 && five_hour.used_percentage < 50' \
+  && mngr message my-agent "ok, kick off the next batch"
+```
+
+The CEL context per source mirrors one entry of `mngr usage --format json`'s
+`sources` array. Each window exposes the writer-emitted fields
+(`used_percentage`, `resets_at`, `window_seconds`, `label`, ...) plus the
+reader-derived `seconds_until_reset`, `elapsed_seconds`, and
+`elapsed_percentage` (the last two require `window_seconds` from the
+writer; absent on variable-duration windows like Claude's overage).
+Source-level fields are exposed too: `session_id` (writer-supplied
+session UUID) and `cost.*` (e.g. `cost.total_cost_usd`), so predicates
+like `cost.total_cost_usd > 5.0` work the same as window predicates.
+
+Exit codes mirror `mngr wait`: 0 matched, 1 error, 2 timeout. Default poll
+interval is 30s; use `--interval` for tighter cadence. To restrict matching
+to a specific writer, use the top-level `source` field in CEL (e.g.
+`--until 'source == "claude" && five_hour.used_percentage < 50'`).
+
 ## Implementing a writer plugin
 
-A writer plugin is responsible for producing `rate_limit_snapshot` events at
-the conventional path. The minimal contract is just the JSONL line shape:
+A writer plugin is responsible for producing `cost_snapshot` events at the
+conventional path. The minimal contract is just the JSONL line shape:
 
 ```jsonl
-{"source":"<your-source>/rate_limits","type":"rate_limit_snapshot","event_id":"evt-<hex>","timestamp":"<ISO 8601>","rate_limits":{"<window-key>":{"used_percentage":<float>,"resets_at":<unix-ts>}}}
+{"source":"<your-source>/usage","type":"cost_snapshot","event_id":"evt-<hex>","timestamp":"<ISO 8601>","session_id":"<uuid|null>","cost":{"total_cost_usd":<float>},"rate_limits":{"<window-key>":{"used_percentage":<float>,"resets_at":<unix-ts>}}}
 ```
+
+The `session_id`, `cost`, and `rate_limits` fields are all individually
+optional; at least one must be present and non-null for the reader to keep
+the event. The `type` field is informational -- the reader doesn't validate
+it -- but `"cost_snapshot"` is the current convention.
 
 Append one line per refresh to:
 
 ```
-<agent_state_dir>/events/<your-source>/rate_limits/events.jsonl
+<agent_state_dir>/events/<your-source>/usage/events.jsonl
 ```
 
 `mngr usage` will pick it up automatically -- no plugin registration with this
@@ -55,3 +86,10 @@ The writer chooses both the window keys and (optionally) per-window
 should be identifier-safe if you want format-template support; the per-window
 `label` controls human display (e.g. `"5h"` vs the literal key `"five_hour"`).
 Render order is the writer's insertion order in the JSONL.
+
+Writers may also include `"window_seconds": <int>` per window to declare a
+fixed window duration. When present, `mngr usage` derives `elapsed_seconds`
+and `elapsed_percentage`, which `mngr usage wait` CEL predicates can use to
+express "75% of the window has elapsed" without callers hardcoding window
+durations. Omit `window_seconds` for windows without a fixed length (e.g.
+Claude's overage indicator).

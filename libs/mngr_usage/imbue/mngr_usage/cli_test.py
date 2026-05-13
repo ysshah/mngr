@@ -4,27 +4,35 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 from pathlib import Path
 from typing import Any
 
-import click
 import pluggy
 import pytest
 from click.testing import CliRunner
 
 from imbue.mngr.config.consts import ROOT_CONFIG_FILENAME
+from imbue.mngr.errors import UserInputError
+from imbue.mngr.hosts.host import Host
+from imbue.mngr.hosts.host import get_agent_state_dir_path
+from imbue.mngr.interfaces.agent import AgentInterface
+from imbue.mngr.interfaces.host import CreateAgentOptions
+from imbue.mngr.primitives import AgentName
+from imbue.mngr.primitives import AgentTypeName
+from imbue.mngr.primitives import CommandString
+from imbue.mngr_usage.api import aggregate_events_to_snapshots
+from imbue.mngr_usage.api import parse_events_from_content
 from imbue.mngr_usage.cli import _build_render_model
-from imbue.mngr_usage.cli import _collapse_by_source
 from imbue.mngr_usage.cli import _flatten_primary_for_template
 from imbue.mngr_usage.cli import _format_duration
 from imbue.mngr_usage.cli import _format_human_line
 from imbue.mngr_usage.cli import _format_reset_phrase
-from imbue.mngr_usage.cli import _gather_snapshots
-from imbue.mngr_usage.cli import _parse_max_age
-from imbue.mngr_usage.cli import _read_last_event
-from imbue.mngr_usage.cli import _snapshot_from_event
+from imbue.mngr_usage.cli import _parse_optional_duration
 from imbue.mngr_usage.cli import usage
+from imbue.mngr_usage.data_types import CostSnapshot
+from imbue.mngr_usage.data_types import SessionCostRecord
 from imbue.mngr_usage.data_types import UsageSnapshot
 from imbue.mngr_usage.data_types import WindowSnapshot
 
@@ -43,8 +51,8 @@ def _make_event(
 ) -> dict:
     """Construct an event matching the writer's emitted shape."""
     return {
-        "source": "claude/rate_limits",
-        "type": "rate_limit_snapshot",
+        "source": "claude/usage",
+        "type": "cost_snapshot",
         "event_id": "evt-test123",
         "timestamp": timestamp,
         "rate_limits": {
@@ -58,19 +66,19 @@ def _make_event(
 # =============================================================================
 
 
-def test_parse_max_age_accepts_units() -> None:
-    assert _parse_max_age("300") == 300
-    assert _parse_max_age("60s") == 60
-    assert _parse_max_age("5m") == 300
-    assert _parse_max_age("2h") == 7200
-    assert _parse_max_age("1d") == 86400
-    assert _parse_max_age(None) is None
-    assert _parse_max_age("") is None
+def test_parse_optional_duration_accepts_units() -> None:
+    assert _parse_optional_duration("300") == 300
+    assert _parse_optional_duration("60s") == 60
+    assert _parse_optional_duration("5m") == 300
+    assert _parse_optional_duration("2h") == 7200
+    assert _parse_optional_duration("1d") == 86400
+    assert _parse_optional_duration(None) is None
+    assert _parse_optional_duration("") is None
 
 
-def test_parse_max_age_rejects_bad_input() -> None:
-    with pytest.raises(click.UsageError):
-        _parse_max_age("forever")
+def test_parse_optional_duration_rejects_bad_input() -> None:
+    with pytest.raises(UserInputError):
+        _parse_optional_duration("forever")
 
 
 def test_format_duration_hits_each_branch() -> None:
@@ -107,149 +115,197 @@ def test_format_human_line_no_data_drops_reset_suffix() -> None:
 # =============================================================================
 
 
-def test_read_last_event_picks_last_valid_line(tmp_path: Path) -> None:
-    """A truncated/garbage trailing line is skipped; the previous valid line wins."""
-    events_file = tmp_path / "events.jsonl"
-    events_file.write_text(
+def test_parse_events_from_content_returns_all_valid_lines() -> None:
+    """Every well-formed JSON line is returned. A truncated trailing line is
+    skipped with a warning rather than failing the whole parse."""
+    content = (
         json.dumps(_make_event("2026-05-08T10:00:00.000000000Z"))
         + "\n"
         + json.dumps(_make_event("2026-05-08T11:00:00.000000000Z"))
         + "\n"
         + "{not valid json"
     )
-    event = _read_last_event(events_file)
-    assert event is not None
-    assert event["timestamp"] == "2026-05-08T11:00:00.000000000Z"
+    events = parse_events_from_content(content, "test")
+    assert len(events) == 2
+    assert events[0]["timestamp"] == "2026-05-08T10:00:00.000000000Z"
+    assert events[1]["timestamp"] == "2026-05-08T11:00:00.000000000Z"
 
 
-def test_read_last_event_returns_none_when_no_valid_lines(tmp_path: Path) -> None:
-    events_file = tmp_path / "events.jsonl"
-    events_file.write_text("garbage\nstill garbage\n")
-    assert _read_last_event(events_file) is None
+def test_parse_events_from_content_returns_empty_for_empty_or_garbage() -> None:
+    assert parse_events_from_content("", "test") == []
+    assert parse_events_from_content("\n\n", "test") == []
+    assert parse_events_from_content("garbage\nstill garbage\n", "test") == []
 
 
-def test_read_last_event_returns_none_when_missing(tmp_path: Path) -> None:
-    assert _read_last_event(tmp_path / "missing.jsonl") is None
+# =============================================================================
+# Aggregation pipeline
+# =============================================================================
 
 
-def test_snapshot_from_event_drops_events_without_rate_limits() -> None:
-    """An event line without a rate_limits field can't make a useful snapshot."""
+def _cost_event(
+    timestamp_iso: str,
+    *,
+    session_id: str,
+    cost_usd: float,
+    rate_limits: dict | None = None,
+) -> dict:
+    """Construct a cost-bearing event for aggregation tests."""
     event = {
-        "source": "claude/rate_limits",
-        "timestamp": "2026-05-08T10:00:00.000000000Z",
-        "type": "rate_limit_snapshot",
-        # no rate_limits field
+        "source": "claude/usage",
+        "type": "cost_snapshot",
+        "event_id": f"evt-{session_id}-{timestamp_iso}",
+        "timestamp": timestamp_iso,
+        "session_id": session_id,
+        "cost": {"total_cost_usd": cost_usd, "total_duration_ms": 1000},
     }
-    assert _snapshot_from_event(event, source_name="claude") is None
+    if rate_limits is not None:
+        event["rate_limits"] = rate_limits
+    return event
 
 
-def test_snapshot_from_event_drops_unparseable_timestamps() -> None:
-    event = _make_event("not-a-timestamp")
-    assert _snapshot_from_event(event, source_name="claude") is None
+def test_aggregate_drops_source_with_no_renderable_content() -> None:
+    """A source whose events have no parseable timestamps yields no snapshot."""
+    events = [{"source": "claude/usage", "type": "cost_snapshot"}]
+    snapshots = aggregate_events_to_snapshots({"claude": events}, since_seconds=86400, now=1_700_001_000)
+    assert snapshots == []
 
 
-def test_snapshot_from_event_round_trips_window_data() -> None:
-    event = _make_event("2026-05-08T10:00:00.000000000Z", used_percentage=42.5, resets_at=1778280000)
-    snap = _snapshot_from_event(event, source_name="claude")
-    assert snap is not None
-    assert snap.source_name == "claude"
-    assert snap.windows["five_hour"].used_percentage == 42.5
-    assert snap.windows["five_hour"].resets_at == 1778280000
-
-
-def test_gather_snapshots_walks_per_agent_event_files(tmp_path: Path) -> None:
-    """Should find rate_limits events under agents/<id>/events/<source>/rate_limits/events.jsonl."""
-    host_dir = tmp_path / "host"
-    # Two agents, each with a rate_limits events file at the conventional path.
-    _write_event(
-        host_dir / "agents" / "agent-aaa" / "events" / "claude" / "rate_limits" / "events.jsonl",
-        _make_event("2026-05-08T10:00:00.000000000Z", used_percentage=10.0),
-    )
-    _write_event(
-        host_dir / "agents" / "agent-bbb" / "events" / "claude" / "rate_limits" / "events.jsonl",
-        _make_event("2026-05-08T11:00:00.000000000Z", used_percentage=99.0),
-    )
-    snapshots = _gather_snapshots(host_dir)
-    assert len(snapshots) == 2
-    # Both have source_name="claude" since both events files live under events/claude/
-    assert {s.source_name for s in snapshots} == {"claude"}
-
-
-def test_gather_snapshots_handles_missing_dirs(tmp_path: Path) -> None:
-    """Missing agents dir, missing events dir, missing rate_limits subdir: all yield nothing."""
-    assert _gather_snapshots(tmp_path / "no_such_dir") == []
-
-    host_dir = tmp_path / "host"
-    (host_dir / "agents").mkdir(parents=True)
-    # No agents
-    assert _gather_snapshots(host_dir) == []
-
-    # Agent has no events dir
-    (host_dir / "agents" / "agent-aaa").mkdir()
-    assert _gather_snapshots(host_dir) == []
-
-    # Events dir is empty
-    (host_dir / "agents" / "agent-aaa" / "events").mkdir()
-    assert _gather_snapshots(host_dir) == []
-
-
-def test_gather_snapshots_picks_up_alternate_source_segments(tmp_path: Path) -> None:
-    """The segment after events/ is the source name -- non-claude sources work too."""
-    host_dir = tmp_path / "host"
-    _write_event(
-        host_dir / "agents" / "agent-x" / "events" / "opencode" / "rate_limits" / "events.jsonl",
-        _make_event("2026-05-08T10:00:00.000000000Z"),
-    )
-    snapshots = _gather_snapshots(host_dir)
+def test_aggregate_keeps_freshest_windows_across_events() -> None:
+    """Windows track an account-level counter; the freshest event's rate_limits wins."""
+    events = [
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "timestamp": "2026-05-08T10:00:00.000000000Z",
+            "rate_limits": {"five_hour": {"used_percentage": 10.0, "resets_at": 9_999_999_999}},
+        },
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "timestamp": "2026-05-08T11:00:00.000000000Z",
+            "rate_limits": {"five_hour": {"used_percentage": 50.0, "resets_at": 9_999_999_999}},
+        },
+    ]
+    snapshots = aggregate_events_to_snapshots({"claude": events}, since_seconds=86400, now=2_000_000_000)
     assert len(snapshots) == 1
-    assert snapshots[0].source_name == "opencode"
+    assert snapshots[0].windows["five_hour"].used_percentage == 50.0
 
 
-def test_gather_snapshots_expands_tilde_in_host_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A ``~``-prefixed host_dir must be expanded before walking the filesystem.
-
-    Regression: mngr's pydantic default for ``default_host_dir`` is the literal
-    ``Path("~/.mngr")`` (unexpanded). Without ``expanduser()``, a clean shell
-    with no ``MNGR_HOST_DIR`` env override would walk a non-existent
-    ``~/.mngr/agents`` and silently report no usage data.
-    """
-    monkeypatch.setenv("HOME", str(tmp_path))
-    _write_event(
-        tmp_path / ".mngr" / "agents" / "agent-aaa" / "events" / "claude" / "rate_limits" / "events.jsonl",
-        _make_event("2026-05-08T10:00:00.000000000Z", used_percentage=42.0),
+def test_aggregate_groups_per_session_keeping_latest_cost() -> None:
+    """For each session_id, the latest cost reading wins (cost is monotonic within a session)."""
+    events = [
+        _cost_event("2026-05-08T10:00:00.000000000Z", session_id="abc", cost_usd=0.10),
+        _cost_event("2026-05-08T10:30:00.000000000Z", session_id="abc", cost_usd=0.42),
+        _cost_event("2026-05-08T11:00:00.000000000Z", session_id="def", cost_usd=1.23),
+    ]
+    snapshots = aggregate_events_to_snapshots(
+        {"claude": events},
+        since_seconds=86400 * 7,
+        now=int(datetime(2026, 5, 8, 12, 0, tzinfo=timezone.utc).timestamp()),
     )
-    snapshots = _gather_snapshots(Path("~/.mngr"))
     assert len(snapshots) == 1
-    assert snapshots[0].source_name == "claude"
+    snap = snapshots[0]
+    assert snap.session_count == 2
+    session_ids = {s.session_id for s in snap.sessions}
+    assert session_ids == {"abc", "def"}
+    by_id = {s.session_id: s for s in snap.sessions}
+    # session abc's latest reading wins: 0.42 (not 0.10).
+    assert by_id["abc"].cost.total_cost_usd == 0.42
+    assert by_id["def"].cost.total_cost_usd == 1.23
+
+
+def test_aggregate_filters_sessions_outside_recency_window() -> None:
+    """Sessions whose last event is older than ``since_seconds`` are excluded."""
+    base = datetime(2026, 5, 8, 12, 0, tzinfo=timezone.utc)
+    fresh_ts = (base - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    stale_ts = (base - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    events = [
+        _cost_event(fresh_ts, session_id="recent", cost_usd=0.42),
+        _cost_event(stale_ts, session_id="old", cost_usd=99.99),
+    ]
+    snapshots = aggregate_events_to_snapshots({"claude": events}, since_seconds=86400, now=int(base.timestamp()))
+    assert len(snapshots) == 1
+    snap = snapshots[0]
+    # The stale session is filtered out of `sessions`; the fresh one remains.
+    assert snap.session_count == 1
+    assert snap.sessions[0].session_id == "recent"
+    # And the aggregate reflects only the in-window session.
+    assert snap.cost.total_cost_usd == 0.42
+
+
+def test_aggregate_sessions_sorted_newest_first() -> None:
+    """``sessions`` is ordered by last_event_at descending so ``current_session`` is sessions[0]."""
+    events = [
+        _cost_event("2026-05-08T10:00:00.000000000Z", session_id="old", cost_usd=0.10),
+        _cost_event("2026-05-08T11:00:00.000000000Z", session_id="mid", cost_usd=0.20),
+        _cost_event("2026-05-08T12:00:00.000000000Z", session_id="new", cost_usd=0.30),
+    ]
+    snapshots = aggregate_events_to_snapshots(
+        {"claude": events},
+        since_seconds=86400 * 7,
+        now=int(datetime(2026, 5, 8, 13, 0, tzinfo=timezone.utc).timestamp()),
+    )
+    assert [s.session_id for s in snapshots[0].sessions] == ["new", "mid", "old"]
+    assert snapshots[0].current_session is not None
+    assert snapshots[0].current_session.session_id == "new"
+
+
+def test_aggregate_returns_cost_only_snapshot_when_no_rate_limits() -> None:
+    """API-key sessions emit cost without rate_limits; the snapshot is still built."""
+    events = [
+        _cost_event("2026-05-08T11:00:00.000000000Z", session_id="api-key-session", cost_usd=1.23),
+    ]
+    snapshots = aggregate_events_to_snapshots(
+        {"claude": events},
+        since_seconds=86400,
+        now=int(datetime(2026, 5, 8, 12, 0, tzinfo=timezone.utc).timestamp()),
+    )
+    assert len(snapshots) == 1
+    snap = snapshots[0]
+    assert snap.windows == {}
+    assert snap.session_count == 1
+    assert snap.sessions[0].cost.total_cost_usd == 1.23
+
+
+def test_aggregate_drops_invalid_session_id_types() -> None:
+    """A non-string session_id is treated as absent rather than raising; the event
+    is dropped from per-session aggregation but contributes to windows / timestamps."""
+    events = [
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "timestamp": "2026-05-08T11:00:00.000000000Z",
+            "session_id": 12345,
+            "cost": {"total_cost_usd": 5.0},
+            "rate_limits": {"five_hour": {"used_percentage": 10.0, "resets_at": 9_999_999_999}},
+        }
+    ]
+    snapshots = aggregate_events_to_snapshots(
+        {"claude": events},
+        since_seconds=86400,
+        now=int(datetime(2026, 5, 8, 12, 0, tzinfo=timezone.utc).timestamp()),
+    )
+    assert len(snapshots) == 1
+    snap = snapshots[0]
+    assert snap.sessions == ()
+    # The windows from the event are still kept (a writer bug on session_id
+    # shouldn't black-hole the rate-limit data).
+    assert snap.windows["five_hour"].used_percentage == 10.0
+
+
+def test_aggregate_returns_no_snapshot_when_only_sessions_outside_window_and_no_windows() -> None:
+    """A source whose only events are out-of-window cost events and no rate_limits
+    contributes nothing renderable -- the snapshot is dropped."""
+    base = datetime(2026, 5, 8, 12, 0, tzinfo=timezone.utc)
+    stale_ts = (base - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    events = [_cost_event(stale_ts, session_id="old", cost_usd=99.99)]
+    snapshots = aggregate_events_to_snapshots({"claude": events}, since_seconds=86400, now=int(base.timestamp()))
+    assert snapshots == []
 
 
 # =============================================================================
 # Snapshot picking + render model
 # =============================================================================
-
-
-def _snap(name: str = "x", at: int = 1000, percentage: float | None = 50.0) -> UsageSnapshot:
-    return UsageSnapshot(
-        source_name=name,
-        updated_at=at,
-        windows={"five_hour": WindowSnapshot(used_percentage=percentage, resets_at=at + 3600)},
-    )
-
-
-def test_collapse_by_source_picks_freshest_per_source() -> None:
-    """Multiple agents writing to the same source should collapse to the freshest."""
-    older_claude = _snap(name="claude", at=1000, percentage=10.0)
-    newer_claude = _snap(name="claude", at=2000, percentage=20.0)
-    only_opencode = _snap(name="opencode", at=1500, percentage=30.0)
-    result = _collapse_by_source([older_claude, newer_claude, only_opencode])
-    assert {s.source_name for s in result} == {"claude", "opencode"}
-    claude_snap = next(s for s in result if s.source_name == "claude")
-    assert claude_snap.updated_at == 2000
-    assert claude_snap.windows["five_hour"].used_percentage == 20.0
-
-
-def test_collapse_by_source_returns_empty_for_empty_input() -> None:
-    assert _collapse_by_source([]) == []
 
 
 def test_render_model_marks_past_reset_as_stale() -> None:
@@ -290,6 +346,82 @@ def test_render_model_fresh() -> None:
     assert model.is_stale is False
 
 
+def test_flatten_for_template_always_includes_cost_and_current_session_keys() -> None:
+    """``cost.*`` and ``current_session.*`` template keys are always populated
+    (empty string when absent) so format templates referencing them don't
+    KeyError on snapshots that pre-date session/cost capture."""
+    snapshot_without_cost = UsageSnapshot(
+        source_name="claude",
+        updated_at=900,
+        windows={"five_hour": WindowSnapshot(used_percentage=42.0, resets_at=1500)},
+    )
+    flat = _flatten_primary_for_template(_build_render_model(snapshot_without_cost, max_age=300, now=1000), now=1000)
+    assert flat["cost.total_cost_usd"] == ""
+    assert flat["cost.total_duration_ms"] == ""
+    assert flat["current_session.session_id"] == ""
+    assert flat["current_session.cost.total_cost_usd"] == ""
+    assert flat["session_count"] == "0"
+
+
+def test_flatten_for_template_populates_cost_and_current_session_when_present() -> None:
+    snapshot = UsageSnapshot(
+        source_name="claude",
+        updated_at=900,
+        windows={},
+        sessions=(
+            SessionCostRecord(
+                session_id="uuid-abc",
+                cost=CostSnapshot(total_cost_usd=0.42, total_duration_ms=12000),
+                first_event_at=900,
+                last_event_at=950,
+            ),
+        ),
+        since_seconds=86400,
+    )
+    flat = _flatten_primary_for_template(_build_render_model(snapshot, max_age=300, now=1000), now=1000)
+    # Top-level cost is the aggregate; with one session it equals the session's reading.
+    assert flat["cost.total_cost_usd"] == "0.42"
+    assert flat["cost.total_duration_ms"] == "12000"
+    # current_session paths expose the latest session's specific reading.
+    assert flat["current_session.session_id"] == "uuid-abc"
+    assert flat["current_session.cost.total_cost_usd"] == "0.42"
+    assert flat["current_session.age_seconds"] == "50"
+    assert flat["session_count"] == "1"
+
+
+def test_flatten_for_template_aggregates_cost_across_sessions() -> None:
+    """Aggregate cost = sum of latest cost per session, exposed as ``cost.*``.
+
+    The snapshot's ``sessions`` is ordered newest-first by contract (the
+    aggregator does the sort); ``current_session`` is just ``sessions[0]``.
+    """
+    snapshot = UsageSnapshot(
+        source_name="claude",
+        updated_at=2000,
+        windows={},
+        sessions=(
+            SessionCostRecord(
+                session_id="def",
+                cost=CostSnapshot(total_cost_usd=1.0),
+                first_event_at=1500,
+                last_event_at=2000,
+            ),
+            SessionCostRecord(
+                session_id="abc",
+                cost=CostSnapshot(total_cost_usd=0.42),
+                first_event_at=1000,
+                last_event_at=1500,
+            ),
+        ),
+        since_seconds=86400,
+    )
+    flat = _flatten_primary_for_template(_build_render_model(snapshot, max_age=300, now=2000), now=2000)
+    assert flat["cost.total_cost_usd"] == "1.42"
+    assert flat["session_count"] == "2"
+    # current_session is the latest by last_event_at (the first element).
+    assert flat["current_session.session_id"] == "def"
+
+
 def test_flatten_for_template_emits_only_present_windows() -> None:
     """Format-template flat dict reflects only the windows the writer actually
     emitted. Absent windows produce no template keys -- that's the writer's
@@ -324,23 +456,48 @@ def cli_profile_dir(temp_host_dir: Path, temp_profile_dir: Path) -> Path:
     return temp_profile_dir
 
 
-def _plant_event(host_dir: Path, agent_id: str, event: dict[str, Any], source: str = "claude") -> None:
-    events_file = host_dir / "agents" / agent_id / "events" / source / "rate_limits" / "events.jsonl"
+@pytest.fixture
+def cli_test_agent(local_host: Host, tmp_path: Path) -> AgentInterface:
+    """Register a real local agent (not started) so ``list_agents`` finds it.
+
+    Returns the registered agent; tests can plant events into its state dir
+    at ``get_agent_state_dir_path(local_host.host_dir, agent.id) / "events" / ...``.
+    """
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    return local_host.create_agent_state(
+        work_dir_path=work_dir,
+        options=CreateAgentOptions(
+            name=AgentName("usage-test"),
+            agent_type=AgentTypeName("generic"),
+            command=CommandString("sleep 9999"),
+        ),
+    )
+
+
+def _plant_event_for_agent(
+    local_host: Host, agent: AgentInterface, event: dict[str, Any], source: str = "claude"
+) -> None:
+    """Plant an event into the agent's events file at the conventional path."""
+    state_dir = get_agent_state_dir_path(local_host.host_dir, agent.id)
+    events_file = state_dir / "events" / source / "usage" / "events.jsonl"
     _write_event(events_file, event)
 
 
+@pytest.mark.tmux
 def test_usage_command_human_format(
     cli_runner: CliRunner,
     plugin_manager: pluggy.PluginManager,
-    temp_host_dir: Path,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
     cli_profile_dir: Path,
 ) -> None:
-    _plant_event(
-        temp_host_dir,
-        "agent-aaa",
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
         {
-            "source": "claude/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "claude/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-1",
             # Timestamp in the future so the snapshot won't be stale-by-age in the test
             "timestamp": "2056-05-08T10:00:00.000000000Z",
@@ -356,18 +513,20 @@ def test_usage_command_human_format(
     assert "73% used" in result.output
 
 
+@pytest.mark.tmux
 def test_usage_command_json_format(
     cli_runner: CliRunner,
     plugin_manager: pluggy.PluginManager,
-    temp_host_dir: Path,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
     cli_profile_dir: Path,
 ) -> None:
-    _plant_event(
-        temp_host_dir,
-        "agent-aaa",
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
         {
-            "source": "claude/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "claude/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-1",
             "timestamp": "2056-05-08T10:00:00.000000000Z",
             "rate_limits": {"five_hour": {"used_percentage": 12.3, "resets_at": 9_999_999_999_999}},
@@ -381,22 +540,76 @@ def test_usage_command_json_format(
     assert payload["sources"][0]["source"] == "claude"
     assert payload["sources"][0]["five_hour"]["used_percentage"] == 12.3
     assert payload["sources"][0]["five_hour"]["is_present"] is True
+    # No window_seconds emitted in this event, so derived elapsed_* fields are None.
+    assert payload["sources"][0]["five_hour"]["window_seconds"] is None
+    assert payload["sources"][0]["five_hour"]["elapsed_seconds"] is None
+    assert payload["sources"][0]["five_hour"]["elapsed_percentage"] is None
     # seven_day was not emitted by the writer, so it doesn't appear in the JSON either.
     assert "seven_day" not in payload["sources"][0]
 
 
+@pytest.mark.tmux
+def test_usage_command_json_surfaces_elapsed_when_window_seconds_present(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """When the writer emits window_seconds, the JSON output exposes elapsed_seconds + elapsed_percentage.
+
+    Anchors `resets_at` 5400s into the future of a 18000s window so 70% has elapsed,
+    independent of when the test runs.
+    """
+    now_s = int(datetime.now(timezone.utc).timestamp())
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-1",
+            # Use a fresh ISO timestamp so the snapshot isn't age-stale.
+            "timestamp": datetime.fromtimestamp(now_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z"),
+            "rate_limits": {
+                "five_hour": {
+                    "used_percentage": 12.3,
+                    "resets_at": now_s + 5400,
+                    "window_seconds": 18000,
+                },
+            },
+        },
+    )
+    result = cli_runner.invoke(
+        usage, ["--format", "json", "--max-age", "300"], obj=plugin_manager, catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output.strip())
+    five_hour = payload["sources"][0]["five_hour"]
+    assert five_hour["window_seconds"] == 18000
+    # Compute the expected elapsed off the CLI's own ``now`` (echoed in the JSON
+    # payload) rather than a clock the test captured before invoking, so any
+    # wall-clock drift between test setup and CLI invocation is cancelled out.
+    cli_now = payload["now"]
+    expected_elapsed = 18000 - (now_s + 5400 - cli_now)
+    assert five_hour["elapsed_seconds"] == expected_elapsed
+    assert five_hour["elapsed_percentage"] == expected_elapsed / 18000 * 100
+
+
+@pytest.mark.tmux
 def test_usage_command_format_template(
     cli_runner: CliRunner,
     plugin_manager: pluggy.PluginManager,
-    temp_host_dir: Path,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
     cli_profile_dir: Path,
 ) -> None:
-    _plant_event(
-        temp_host_dir,
-        "agent-aaa",
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
         {
-            "source": "claude/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "claude/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-1",
             "timestamp": "2056-05-08T10:00:00.000000000Z",
             "rate_limits": {
@@ -418,7 +631,6 @@ def test_usage_command_format_template(
 def test_usage_command_no_data_when_no_events(
     cli_runner: CliRunner,
     plugin_manager: pluggy.PluginManager,
-    temp_host_dir: Path,
     cli_profile_dir: Path,
 ) -> None:
     """No agents on the host means no events files; render the no-data hint."""
@@ -427,30 +639,52 @@ def test_usage_command_no_data_when_no_events(
     assert "No usage data yet" in result.output
 
 
+@pytest.mark.tmux
 def test_usage_command_picks_freshest_across_agents(
     cli_runner: CliRunner,
     plugin_manager: pluggy.PluginManager,
-    temp_host_dir: Path,
+    local_host: Host,
+    tmp_path: Path,
     cli_profile_dir: Path,
 ) -> None:
     """Two agents, two events, the most-recent timestamp wins."""
-    _plant_event(
-        temp_host_dir,
-        "agent-old",
+    work_dir_old = tmp_path / "work-old"
+    work_dir_old.mkdir()
+    agent_old = local_host.create_agent_state(
+        work_dir_path=work_dir_old,
+        options=CreateAgentOptions(
+            name=AgentName("usage-test-old"),
+            agent_type=AgentTypeName("generic"),
+            command=CommandString("sleep 9999"),
+        ),
+    )
+    work_dir_new = tmp_path / "work-new"
+    work_dir_new.mkdir()
+    agent_new = local_host.create_agent_state(
+        work_dir_path=work_dir_new,
+        options=CreateAgentOptions(
+            name=AgentName("usage-test-new"),
+            agent_type=AgentTypeName("generic"),
+            command=CommandString("sleep 9999"),
+        ),
+    )
+    _plant_event_for_agent(
+        local_host,
+        agent_old,
         {
-            "source": "claude/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "claude/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-old",
             "timestamp": "2056-05-08T10:00:00.000000000Z",
             "rate_limits": {"five_hour": {"used_percentage": 10.0, "resets_at": 9_999_999_999_999}},
         },
     )
-    _plant_event(
-        temp_host_dir,
-        "agent-new",
+    _plant_event_for_agent(
+        local_host,
+        agent_new,
         {
-            "source": "claude/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "claude/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-new",
             "timestamp": "2056-05-08T11:00:00.000000000Z",
             "rate_limits": {"five_hour": {"used_percentage": 99.0, "resets_at": 9_999_999_999_999}},
@@ -462,17 +696,20 @@ def test_usage_command_picks_freshest_across_agents(
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output.strip())
     # Both events share source_name="claude" since they live under .../events/claude/...
-    # _collapse_by_source keeps only the freshest per source, so we see exactly one
-    # entry and its data is the newer event's.
+    # The aggregator groups events from all agents under one source and keeps the
+    # freshest event's rate_limits as the snapshot's windows, so we see exactly
+    # one entry and its data is the newer event's.
     assert len(payload["sources"]) == 1
     assert payload["sources"][0]["source"] == "claude"
     assert payload["sources"][0]["five_hour"]["used_percentage"] == 99.0
 
 
+@pytest.mark.tmux
 def test_usage_command_uses_reset_specific_warning_when_window_just_reset(
     cli_runner: CliRunner,
     plugin_manager: pluggy.PluginManager,
-    temp_host_dir: Path,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
     cli_profile_dir: Path,
 ) -> None:
     """Regression: when a snapshot is fresh but a window already reset, the
@@ -480,12 +717,12 @@ def test_usage_command_uses_reset_specific_warning_when_window_just_reset(
     updated now ago"). The age-based warning fires only when the snapshot
     itself is stale by age."""
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
-    _plant_event(
-        temp_host_dir,
-        "agent-aaa",
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
         {
-            "source": "claude/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "claude/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-fresh",
             "timestamp": now_iso,
             "rate_limits": {
@@ -502,31 +739,487 @@ def test_usage_command_uses_reset_specific_warning_when_window_just_reset(
     assert "a window already reset" in result.output
 
 
+@pytest.mark.tmux
+def test_usage_wait_matches_when_predicate_already_true(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """End-to-end: planted snapshot already satisfies the predicate -> exit 0 on first poll."""
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-1",
+            "timestamp": "2056-05-08T10:00:00.000000000Z",
+            "rate_limits": {
+                "five_hour": {"used_percentage": 12.0, "resets_at": 9_999_999_999_999, "window_seconds": 18000},
+            },
+        },
+    )
+    result = cli_runner.invoke(
+        usage,
+        ["wait", "--until", "five_hour.used_percentage < 50", "--interval", "1s", "--timeout", "5s"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert "Matched on source" in result.output or "matched" in result.output.lower()
+
+
+@pytest.mark.tmux
+def test_usage_wait_times_out_when_predicate_never_satisfied(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """End-to-end: predicate always false -> exit 2 (timeout) after --timeout passes."""
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-1",
+            "timestamp": "2056-05-08T10:00:00.000000000Z",
+            "rate_limits": {
+                "five_hour": {"used_percentage": 90.0, "resets_at": 9_999_999_999_999, "window_seconds": 18000},
+            },
+        },
+    )
+    result = cli_runner.invoke(
+        usage,
+        ["wait", "--until", "five_hour.used_percentage < 50", "--interval", "1s", "--timeout", "1s"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    # Exit code 2 == EXIT_CODE_TIMEOUT from mngr.cli.exit_codes; matches `mngr wait`.
+    assert result.exit_code == 2, result.output
+    assert "Timed out" in result.output
+
+
+def test_usage_wait_rejects_group_level_options_when_subcommand_invoked(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    cli_profile_dir: Path,
+) -> None:
+    """Group-level options like `--local` placed before the subcommand are silently
+    ignored by Click's early-return. We surface a UserInputError instead so the user
+    sees their flag is in the wrong position."""
+    result = cli_runner.invoke(
+        usage,
+        ["--local", "wait", "--until", "true", "--timeout", "1s"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    assert result.exit_code != 0
+    # The error names the offending flag and the corrective placement.
+    assert "--local" in result.output
+    assert "wait" in result.output
+
+
+def test_usage_wait_rejection_uses_visible_flag_name_for_renamed_params(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    cli_profile_dir: Path,
+) -> None:
+    """The error message must use the user-visible CLI flag (e.g. ``--format``),
+    not the underlying click param name (``output_format``). Otherwise the
+    suggestion sends the user looking for a flag that doesn't exist."""
+    result = cli_runner.invoke(
+        usage,
+        ["--format", "json", "wait", "--until", "true", "--timeout", "1s"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    assert result.exit_code != 0
+    assert "--format" in result.output
+    # The internal param name must NOT leak into the message.
+    assert "--output-format" not in result.output
+
+
+def test_usage_wait_accepts_subcommand_level_options(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    cli_profile_dir: Path,
+) -> None:
+    """Sanity: putting the same flag after the subcommand is the supported form
+    and reaches the wait body (here it times out since no matching agent exists)."""
+    result = cli_runner.invoke(
+        usage,
+        ["wait", "--until", "true", "--local", "--interval", "1s", "--timeout", "1s"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    # `--until 'true'` would normally match instantly, but with no agents present
+    # there are no snapshots to evaluate against, so the wait times out (exit 2).
+    assert result.exit_code in (0, 2), result.output
+
+
+def test_usage_wait_rejects_invalid_cel(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    cli_profile_dir: Path,
+) -> None:
+    """Invalid CEL must fail fast with a clear error rather than time out."""
+    result = cli_runner.invoke(
+        usage,
+        ["wait", "--until", "this is not a valid cel expression {[", "--interval", "1s", "--timeout", "1s"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    # MngrError bubbles up as a non-zero exit; the user-visible signal is the
+    # "Invalid include filter" message.
+    assert result.exit_code != 0
+    assert "Invalid" in result.output or "invalid" in result.output.lower()
+
+
+@pytest.mark.tmux
+def test_usage_command_renders_session_cost_line_for_subscription_user(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """Subscription users get both rate_limits AND cost in the statusline payload.
+    The human output should show a session-anchored cost line between the source
+    header and the window lines.
+
+    Uses a fresh ISO timestamp (not a far-future literal) so the session
+    falls inside the 24h recency window the reader applies. With only one
+    session the renderer suppresses the redundant 'total: ...' line."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-1",
+            "timestamp": now_iso,
+            "session_id": "abc12345-uuid-rest",
+            "cost": {"total_cost_usd": 0.4275, "total_duration_ms": 12000},
+            "rate_limits": {
+                "five_hour": {"used_percentage": 73.4, "resets_at": 9_999_999_999_999, "label": "5h"},
+            },
+        },
+    )
+    result = cli_runner.invoke(usage, ["--max-age", "300"], obj=plugin_manager, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    # Session ID is truncated to 8 chars for the human view; cost is shown with 2 decimals.
+    assert "session abc12345:" in result.output
+    assert "$0.43" in result.output
+    # Single session => no total line (it would duplicate the session line).
+    assert "total:" not in result.output
+    # The window line still renders alongside.
+    assert "5h:" in result.output
+    # The session/cost line must appear between the [source] header and the window line.
+    assert result.output.index("[claude]") < result.output.index("session abc12345:")
+    assert result.output.index("session abc12345:") < result.output.index("5h:")
+
+
+@pytest.mark.tmux
+def test_usage_command_renders_cost_only_for_api_key_user(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """API-key sessions emit cost but never rate_limits. The human output should
+    still render the session/cost line so the user sees their spend, without the
+    "no data" hint that fires when nothing renderable exists."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-1",
+            "timestamp": now_iso,
+            "session_id": "deadbeef-uuid-rest",
+            "cost": {"total_cost_usd": 1.23},
+            "rate_limits": None,
+        },
+    )
+    result = cli_runner.invoke(usage, ["--max-age", "300"], obj=plugin_manager, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert "session deadbeef:" in result.output
+    assert "$1.23" in result.output
+    # The "No usage data yet" hint must not fire -- cost IS data.
+    assert "No usage data yet" not in result.output
+
+
+@pytest.mark.tmux
+def test_usage_command_json_includes_session_id_and_cost(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """JSON output exposes aggregate cost at the source level, the current
+    session under ``current_session``, and the full sessions list."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-1",
+            "timestamp": now_iso,
+            "session_id": "uuid-abc",
+            "cost": {"total_cost_usd": 0.42, "total_duration_ms": 12000, "total_api_duration_ms": 8000},
+            "rate_limits": {"five_hour": {"used_percentage": 12.3, "resets_at": 9_999_999_999_999}},
+        },
+    )
+    result = cli_runner.invoke(
+        usage, ["--format", "json", "--max-age", "300"], obj=plugin_manager, catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output.strip())
+    source = payload["sources"][0]
+    # Top-level cost is the aggregate; with one session it equals that session's reading.
+    assert source["cost"]["total_cost_usd"] == 0.42
+    assert source["cost"]["total_duration_ms"] == 12000
+    assert source["cost"]["total_api_duration_ms"] == 8000
+    # Fields the writer didn't supply are still present in the dict with None values
+    # (sum of [None] yields None).
+    assert source["cost"]["total_lines_added"] is None
+    # current_session carries the latest session's full record.
+    assert source["current_session"]["session_id"] == "uuid-abc"
+    assert source["current_session"]["cost"]["total_cost_usd"] == 0.42
+    # sessions[] enumerates every session in the recency window.
+    assert len(source["sessions"]) == 1
+    assert source["sessions"][0]["session_id"] == "uuid-abc"
+    assert source["session_count"] == 1
+
+
+@pytest.mark.tmux
+def test_usage_command_aggregates_cost_across_agents_in_same_source(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    tmp_path: Path,
+    cli_profile_dir: Path,
+) -> None:
+    """Two Claude agents on different sessions both contribute to ``claude``'s
+    aggregate cost. The human output shows the current session's line plus a
+    total line, and JSON exposes both session records under sessions[]."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    agent_a_dir = tmp_path / "agent-a"
+    agent_a_dir.mkdir()
+    agent_a = local_host.create_agent_state(
+        work_dir_path=agent_a_dir,
+        options=CreateAgentOptions(
+            name=AgentName("usage-agg-a"),
+            agent_type=AgentTypeName("generic"),
+            command=CommandString("sleep 9999"),
+        ),
+    )
+    agent_b_dir = tmp_path / "agent-b"
+    agent_b_dir.mkdir()
+    agent_b = local_host.create_agent_state(
+        work_dir_path=agent_b_dir,
+        options=CreateAgentOptions(
+            name=AgentName("usage-agg-b"),
+            agent_type=AgentTypeName("generic"),
+            command=CommandString("sleep 9999"),
+        ),
+    )
+    _plant_event_for_agent(
+        local_host,
+        agent_a,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-a",
+            "timestamp": now_iso,
+            "session_id": "session-aaaa-uuid",
+            "cost": {"total_cost_usd": 0.50},
+        },
+    )
+    _plant_event_for_agent(
+        local_host,
+        agent_b,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-b",
+            "timestamp": now_iso,
+            "session_id": "session-bbbb-uuid",
+            "cost": {"total_cost_usd": 1.20},
+        },
+    )
+    result = cli_runner.invoke(
+        usage, ["--format", "json", "--max-age", "300"], obj=plugin_manager, catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output.strip())
+    source = payload["sources"][0]
+    assert source["session_count"] == 2
+    # Aggregate cost is the sum across all sessions in the recency window.
+    assert source["cost"]["total_cost_usd"] == pytest.approx(1.70)
+    # Both session_ids appear under sessions[].
+    session_ids = {s["session_id"] for s in source["sessions"]}
+    assert session_ids == {"session-aaaa-uuid", "session-bbbb-uuid"}
+
+
+@pytest.mark.tmux
+def test_usage_command_emits_total_line_with_multiple_sessions(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """Multiple sessions in the recency window produce both a current-session
+    line and an aggregate total line in the human output."""
+    base = datetime.now(timezone.utc)
+    now_iso = base.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    earlier_iso = (base - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-earlier",
+            "timestamp": earlier_iso,
+            "session_id": "olderseessionid",
+            "cost": {"total_cost_usd": 1.00},
+        },
+    )
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-now",
+            "timestamp": now_iso,
+            "session_id": "currentsession",
+            "cost": {"total_cost_usd": 0.30},
+        },
+    )
+    result = cli_runner.invoke(usage, ["--max-age", "300"], obj=plugin_manager, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    # Current session line shows the latest session's truncated id and its cost.
+    # "currentsession" truncated to 8 chars = "currents".
+    assert "session currents:" in result.output
+    assert "$0.30" in result.output
+    # Total line shows the aggregate and the session count.
+    assert "total: $1.30" in result.output
+    assert "2 sessions" in result.output
+
+
+@pytest.mark.tmux
+def test_usage_command_excludes_stale_session_via_since(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """--since tightens the recency window; a session whose last event is older
+    than --since is excluded from the aggregate."""
+    base = datetime.now(timezone.utc)
+    now_iso = base.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    stale_iso = (base - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-stale",
+            "timestamp": stale_iso,
+            "session_id": "should-be-excluded",
+            "cost": {"total_cost_usd": 99.0},
+        },
+    )
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-fresh",
+            "timestamp": now_iso,
+            "session_id": "in-window",
+            "cost": {"total_cost_usd": 0.50},
+        },
+    )
+    # --since 1h drops the 3h-old session.
+    result = cli_runner.invoke(
+        usage,
+        ["--format", "json", "--max-age", "300", "--since", "1h"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output.strip())
+    source = payload["sources"][0]
+    assert source["session_count"] == 1
+    assert source["cost"]["total_cost_usd"] == pytest.approx(0.50)
+
+
+@pytest.mark.tmux
 def test_usage_command_human_format_multi_source(
     cli_runner: CliRunner,
     plugin_manager: pluggy.PluginManager,
-    temp_host_dir: Path,
+    local_host: Host,
+    tmp_path: Path,
     cli_profile_dir: Path,
 ) -> None:
     """When two distinct sources contribute, render each as its own [source] section."""
-    _plant_event(
-        temp_host_dir,
-        "agent-aaa",
+    work_dir_a = tmp_path / "work-a"
+    work_dir_a.mkdir()
+    agent_a = local_host.create_agent_state(
+        work_dir_path=work_dir_a,
+        options=CreateAgentOptions(
+            name=AgentName("usage-test-claude"),
+            agent_type=AgentTypeName("generic"),
+            command=CommandString("sleep 9999"),
+        ),
+    )
+    work_dir_b = tmp_path / "work-b"
+    work_dir_b.mkdir()
+    agent_b = local_host.create_agent_state(
+        work_dir_path=work_dir_b,
+        options=CreateAgentOptions(
+            name=AgentName("usage-test-opencode"),
+            agent_type=AgentTypeName("generic"),
+            command=CommandString("sleep 9999"),
+        ),
+    )
+    _plant_event_for_agent(
+        local_host,
+        agent_a,
         {
-            "source": "claude/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "claude/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-claude",
             "timestamp": "2056-05-08T10:00:00.000000000Z",
             "rate_limits": {"five_hour": {"used_percentage": 11.0, "resets_at": 9_999_999_999_999}},
         },
         source="claude",
     )
-    _plant_event(
-        temp_host_dir,
-        "agent-bbb",
+    _plant_event_for_agent(
+        local_host,
+        agent_b,
         {
-            "source": "opencode/rate_limits",
-            "type": "rate_limit_snapshot",
+            "source": "opencode/usage",
+            "type": "cost_snapshot",
             "event_id": "evt-opencode",
             "timestamp": "2056-05-08T11:00:00.000000000Z",
             "rate_limits": {"five_hour": {"used_percentage": 22.0, "resets_at": 9_999_999_999_999}},

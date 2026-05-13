@@ -1,39 +1,56 @@
 from __future__ import annotations
 
-import json
-import re
 import time
-from collections.abc import Iterable
-from datetime import datetime
-from pathlib import Path
 from typing import Any
 from typing import assert_never
 
 import click
+from click_option_group import optgroup
 from loguru import logger
 
 from imbue.imbue_common.frozen_model import FrozenModel
 from imbue.imbue_common.pure import pure
 from imbue.mngr.cli.common_opts import add_common_options
 from imbue.mngr.cli.common_opts import setup_command_context
+from imbue.mngr.cli.exit_codes import EXIT_CODE_ERROR
+from imbue.mngr.cli.exit_codes import EXIT_CODE_SUCCESS
+from imbue.mngr.cli.exit_codes import EXIT_CODE_TIMEOUT
+from imbue.mngr.cli.filter_opts import AgentFilterCliOptions
+from imbue.mngr.cli.filter_opts import add_agent_filter_options
+from imbue.mngr.cli.filter_opts import build_agent_filter_cel
 from imbue.mngr.cli.help_formatter import CommandHelpMetadata
 from imbue.mngr.cli.help_formatter import add_pager_help_option
+from imbue.mngr.cli.output_helpers import emit_event
 from imbue.mngr.cli.output_helpers import emit_final_json
+from imbue.mngr.cli.output_helpers import emit_info
 from imbue.mngr.cli.output_helpers import render_format_template
 from imbue.mngr.cli.output_helpers import write_human_line
 from imbue.mngr.config.data_types import CommonCliOptions
+from imbue.mngr.errors import MngrError
+from imbue.mngr.errors import UserInputError
 from imbue.mngr.primitives import OutputFormat
+from imbue.mngr.utils.cel_utils import compile_cel_filters
+from imbue.mngr.utils.duration import parse_duration_to_seconds
+from imbue.mngr_usage.api import WaitForUsageResult
+from imbue.mngr_usage.api import derive_elapsed
+from imbue.mngr_usage.api import empty_current_session_dict
+from imbue.mngr_usage.api import gather_usage_snapshots
+from imbue.mngr_usage.api import session_render_dict
+from imbue.mngr_usage.api import wait_for_usage
+from imbue.mngr_usage.api import window_has_data
+from imbue.mngr_usage.api import window_render_dict
+from imbue.mngr_usage.data_types import CostSnapshot
+from imbue.mngr_usage.data_types import SessionCostRecord
 from imbue.mngr_usage.data_types import UsagePluginConfig
 from imbue.mngr_usage.data_types import UsageSnapshot
 from imbue.mngr_usage.data_types import WindowSnapshot
 
-# Discovery convention: each agent's state dir holds rate-limits events at
-#   <agent_state_dir>/events/<source>/rate_limits/events.jsonl
-# This mirrors the common_transcript pattern (events/<source>/common_transcript/
-# events.jsonl) used by `mngr transcript`. The <source> segment names the
-# writer (a free-form identifier chosen by the writer plugin) and becomes the
-# UsageSnapshot.source_name for the event.
-_RATE_LIMITS_EVENTS_LEAF: tuple[str, str] = ("rate_limits", "events.jsonl")
+# Discovery convention is documented in the ``mngr_usage.api`` module
+# docstring; the CLI just calls it. ``mngr usage`` finds events by
+# enumerating agents via ``list_agents`` and reading per-agent events via
+# the events API -- this works uniformly for local and remote agents, and
+# inherits ``mngr list``'s CEL filter machinery (``--include``,
+# ``--exclude``, ``--provider``, ``--local``, ...).
 
 _NO_DATA_HINT = (
     "No usage data yet -- check that a usage writer plugin is installed in the env "
@@ -41,230 +58,39 @@ _NO_DATA_HINT = (
     "after that plugin was installed and (b) is still alive."
 )
 
+# How many characters of the session UUID to show in the human view.
+# Full UUIDs (~36 chars) dominate the line; first 8 disambiguate well
+# enough for the at-a-glance summary while keeping the line short. JSON
+# and format-template surfaces always carry the full UUID.
+_SESSION_ID_DISPLAY_PREFIX_LEN = 8
 
-class UsageCliOptions(CommonCliOptions):
+
+class UsageCliOptions(CommonCliOptions, AgentFilterCliOptions):
     """Options for the `mngr usage` command.
 
-    Inherits common options (output_format, quiet, verbose, etc.) from CommonCliOptions.
+    Inherits common output options (output_format, quiet, verbose, etc.) from
+    ``CommonCliOptions`` and the agent-filter flags (``--include``,
+    ``--exclude``, ``--local``, ``--running``, ``--project``, ``--label``,
+    ...) from ``AgentFilterCliOptions`` so the same filtering vocabulary
+    ``mngr list`` and ``mngr kanpan`` use applies here too.
     """
 
     max_age: str | None
+    since: str | None
+    provider: tuple[str, ...]
 
 
 @pure
-def _parse_max_age(value: str | None) -> int | None:
-    """Parse a max-age value like "300" or "5m" into seconds.
+def _parse_optional_duration(value: str | None) -> int | None:
+    """Thin wrapper around ``parse_duration_to_seconds`` for optional CLI duration flags.
 
-    Accepts a bare integer (seconds), or a number followed by s/m/h/d.
+    Returns ``None`` when the flag wasn't supplied (or was empty); otherwise
+    delegates so durations are accepted consistently with the rest of mngr
+    (e.g. ``300``, ``5m``, ``2h``, ``1d``).
     """
-    if value is None:
+    if value is None or not value.strip():
         return None
-    value = value.strip().lower()
-    if not value:
-        return None
-    match = re.fullmatch(r"(\d+)\s*([smhd]?)", value)
-    if match is None:
-        raise click.UsageError(f"Invalid --max-age value: {value!r}. Expected e.g. '300', '5m', '2h'.")
-    n = int(match.group(1))
-    unit = match.group(2) or "s"
-    multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
-    return n * multiplier
-
-
-# =============================================================================
-# Discovery + parsing
-# =============================================================================
-
-
-def _iter_rate_limit_event_files(host_dir: Path) -> Iterable[tuple[Path, str]]:
-    """Yield ``(events_file, source_name)`` pairs across all agents on this host.
-
-    Pattern: ``<host_dir>/agents/agent-*/events/<source>/rate_limits/events.jsonl``
-    -- the same shape ``mngr transcript`` uses for ``events/<source>/common_transcript/...``.
-    The ``<source>`` segment is what we use as the snapshot source name.
-    Missing path components yield nothing rather than raising.
-
-    ``host_dir`` is ``expanduser()``'d defensively because mngr's pydantic
-    default for ``default_host_dir`` is the literal unexpanded ``Path("~/.mngr")``
-    when neither ``MNGR_HOST_DIR`` env var nor a config file overrides it
-    (see ``libs/mngr/imbue/mngr/config/loader.py``). Without the expansion,
-    a clean shell with no ``MNGR_HOST_DIR`` would walk a non-existent
-    ``~/.mngr/agents`` and silently report no usage data.
-    """
-    agents_dir = host_dir.expanduser() / "agents"
-    if not agents_dir.is_dir():
-        return
-    for agent_state_dir in agents_dir.iterdir():
-        if not agent_state_dir.is_dir():
-            continue
-        events_dir = agent_state_dir / "events"
-        if not events_dir.is_dir():
-            continue
-        for source_dir in events_dir.iterdir():
-            if not source_dir.is_dir():
-                continue
-            candidate = source_dir / _RATE_LIMITS_EVENTS_LEAF[0] / _RATE_LIMITS_EVENTS_LEAF[1]
-            if candidate.is_file():
-                yield candidate, source_dir.name
-
-
-def _read_last_event(events_file: Path) -> dict[str, Any] | None:
-    """Read the last well-formed JSON object from a JSONL events file.
-
-    Walks lines from the end; tolerates a truncated trailing line by skipping
-    it and trying the previous one. Returns None if no valid line exists.
-    """
-    try:
-        text = events_file.read_text()
-    except OSError as e:
-        logger.debug("Could not read {}: {}", events_file, e)
-        return None
-    for line in reversed([raw for raw in text.splitlines() if raw.strip()]):
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError as e:
-            # A truncated trailing line (writer mid-flight, no newline yet) is the
-            # most common case; skip it and try the previous one. We log at warning
-            # level for visibility because corrupt earlier lines indicate something
-            # worse and the user should know about it; expected truncation will
-            # resolve on the next render.
-            logger.warning("Skipping malformed event line in {}: {}", events_file, e)
-            continue
-        if isinstance(event, dict):
-            return event
-    return None
-
-
-@pure
-def _parse_iso_timestamp(value: Any) -> int | None:
-    """Convert an ISO 8601 ``timestamp`` field to a Unix timestamp.
-
-    Returns None on any parse failure. The writer emits a fixed-width
-    nanosecond-precision form (``%Y-%m-%dT%H:%M:%S.000000000Z``) but we
-    accept any form ``datetime.fromisoformat`` handles.
-    """
-    if not isinstance(value, str):
-        return None
-    normalized = value.rstrip("Z") + "+00:00" if value.endswith("Z") else value
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    return int(dt.timestamp())
-
-
-@pure
-def _coerce_optional_int(value: Any) -> int | None:
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-@pure
-def _coerce_optional_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-@pure
-def _coerce_optional_str(value: Any) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-@pure
-def _coerce_optional_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
-
-
-def _windows_from_event(event: dict[str, Any]) -> dict[str, WindowSnapshot]:
-    """Reshape an event's ``rate_limits`` payload into UsageSnapshot windows.
-
-    The on-disk event shape (matching what the writer emits) is:
-
-        {"source": "<source>/rate_limits", "type": "rate_limit_snapshot",
-         "event_id": ..., "timestamp": ...,
-         "rate_limits": {"<window_key>": {"used_percentage": 11, "resets_at": ...,
-                                          "label": "5h"}, ...}}
-
-    Window keys and their order are entirely up to the writer; we preserve
-    JSONL insertion order. Per-window ``label`` (optional) is what the
-    human renderer uses; missing labels fall back to the window key.
-    Missing fields are coerced to None.
-    """
-    rate_limits = event.get("rate_limits")
-    if not isinstance(rate_limits, dict):
-        return {}
-    windows: dict[str, WindowSnapshot] = {}
-    for window_key, window_value in rate_limits.items():
-        if not isinstance(window_value, dict):
-            continue
-        windows[str(window_key)] = WindowSnapshot(
-            used_percentage=_coerce_optional_float(window_value.get("used_percentage")),
-            resets_at=_coerce_optional_int(window_value.get("resets_at")),
-            label=_coerce_optional_str(window_value.get("label")),
-            status=_coerce_optional_str(window_value.get("status")),
-            is_using_overage=_coerce_optional_bool(window_value.get("is_using_overage")),
-        )
-    return windows
-
-
-def _snapshot_from_event(event: dict[str, Any], source_name: str) -> UsageSnapshot | None:
-    """Reshape one events.jsonl line into a UsageSnapshot, or None if unusable."""
-    timestamp = _parse_iso_timestamp(event.get("timestamp"))
-    if timestamp is None:
-        return None
-    windows = _windows_from_event(event)
-    if not windows:
-        return None
-    return UsageSnapshot(source_name=source_name, windows=windows, updated_at=timestamp)
-
-
-def _gather_snapshots(host_dir: Path) -> list[UsageSnapshot]:
-    """Walk events files across all agents, return one UsageSnapshot per source.
-
-    Multiple agents may share the same source name -- the writer plugin
-    chooses the segment, so all agents that share a writer write to the
-    same ``events/<source>/rate_limits/events.jsonl`` under their own state
-    dirs. For each (events_file, source_name) we extract the last event;
-    if several events files exist for the same source_name,
-    ``_collapse_by_source`` later keeps the freshest per source_name.
-    """
-    snapshots: list[UsageSnapshot] = []
-    for events_file, source_name in _iter_rate_limit_event_files(host_dir):
-        event = _read_last_event(events_file)
-        if event is None:
-            continue
-        snapshot = _snapshot_from_event(event, source_name)
-        if snapshot is not None:
-            snapshots.append(snapshot)
-    return snapshots
-
-
-@pure
-def _collapse_by_source(snapshots: list[UsageSnapshot]) -> list[UsageSnapshot]:
-    """Reduce per-agent snapshots to one per ``source_name`` (the freshest).
-
-    Multiple agents may write to the same source (e.g. several Claude agents
-    all writing to ``events/claude/rate_limits/events.jsonl`` in their own
-    state dirs). The user wants the most recent reading of each source, not
-    a separate block per agent. The returned list's order is unspecified --
-    callers re-sort freshest-first by ``(updated_at, source_name)`` anyway.
-    """
-    by_source: dict[str, UsageSnapshot] = {}
-    for snap in snapshots:
-        existing = by_source.get(snap.source_name)
-        # ``existing`` was looked up under ``snap.source_name``, so the keys
-        # match by construction -- compare on ``updated_at`` alone.
-        if existing is None or snap.updated_at > existing.updated_at:
-            by_source[snap.source_name] = snap
-    return list(by_source.values())
+    return int(parse_duration_to_seconds(value))
 
 
 # =============================================================================
@@ -301,6 +127,25 @@ def _format_reset_phrase(resets_at: int, now: int) -> str:
 
 
 @pure
+def _format_money(value: float) -> str:
+    """Render a USD amount in a money-conventional way: ``$0.42``, ``$5.43``.
+
+    Two decimals everywhere for visual stability; users who need more
+    precision can drop to ``--format json`` or a format template, which
+    carry the raw floats unchanged.
+    """
+    return f"${value:.2f}"
+
+
+@pure
+def _format_age_phrase(seconds: int) -> str:
+    """Render ``seconds`` as a relative-time phrase: ``2m ago`` / ``just now``."""
+    if seconds <= 1:
+        return "just now"
+    return f"{_format_duration(seconds)} ago"
+
+
+@pure
 def _format_human_line(window_label: str, window: WindowSnapshot, now: int) -> str:
     """Render one window's status as a single human-readable line."""
     if window.used_percentage is None:
@@ -314,6 +159,41 @@ def _format_human_line(window_label: str, window: WindowSnapshot, now: int) -> s
 
 
 @pure
+def _format_session_line(session: SessionCostRecord, now: int) -> str | None:
+    """Render the current session's cost line: ``session abc12345: $0.42 (2m ago)``.
+
+    Returns None when there's nothing useful to show (no total_cost_usd).
+    Truncates the session UUID to ``_SESSION_ID_DISPLAY_PREFIX_LEN`` chars
+    for visual compactness; the full UUID is still in JSON / format-template
+    surfaces.
+    """
+    cost_usd = session.cost.total_cost_usd
+    if cost_usd is None:
+        return None
+    age_seconds = max(0, now - session.last_event_at)
+    return (
+        f"session {session.session_id[:_SESSION_ID_DISPLAY_PREFIX_LEN]}: "
+        f"{_format_money(cost_usd)} ({_format_age_phrase(age_seconds)})"
+    )
+
+
+@pure
+def _format_total_line(aggregate_cost: CostSnapshot, session_count: int, since_seconds: int) -> str | None:
+    """Render the aggregate cost line: ``total: $5.43 across 4 sessions in last 24h``.
+
+    Returns None when the aggregate has no total_cost_usd (no usable cost
+    data anywhere). Callers should only emit this for snapshots with more
+    than one session; the single-session case is already covered by the
+    per-session line and the total would be a redundant restatement.
+    """
+    total = aggregate_cost.total_cost_usd
+    if total is None:
+        return None
+    session_word = "session" if session_count == 1 else "sessions"
+    return f"total: {_format_money(total)} across {session_count} {session_word} in last {_format_duration(since_seconds)}"
+
+
+@pure
 def _window_to_template_values(window: WindowSnapshot, now: int) -> dict[str, str]:
     """Render a window's fields into string values keyed for format-template substitution."""
     seconds_until: str
@@ -322,12 +202,26 @@ def _window_to_template_values(window: WindowSnapshot, now: int) -> dict[str, st
     else:
         seconds_until = ""
     used_percentage = "" if window.used_percentage is None else f"{window.used_percentage:.2f}"
+    elapsed_seconds, elapsed_percentage = derive_elapsed(window, now)
     return {
         "used_percentage": used_percentage,
         "resets_at": "" if window.resets_at is None else str(window.resets_at),
         "seconds_until_reset": seconds_until,
-        "is_present": "true" if window.used_percentage is not None or window.resets_at is not None else "false",
+        "window_seconds": "" if window.window_seconds is None else str(window.window_seconds),
+        "elapsed_seconds": "" if elapsed_seconds is None else str(elapsed_seconds),
+        "elapsed_percentage": "" if elapsed_percentage is None else f"{elapsed_percentage:.2f}",
+        "is_present": "true" if window_has_data(window) else "false",
     }
+
+
+@pure
+def _stringify_for_template(value: Any) -> str:
+    """Render a single CEL/JSON value as a string for format-template substitution.
+
+    Treats None as empty so a template like ``{cost.total_cost_usd}`` doesn't
+    render the literal ``None`` when the field is absent.
+    """
+    return "" if value is None else str(value)
 
 
 class _UsageRenderModel(FrozenModel):
@@ -336,6 +230,11 @@ class _UsageRenderModel(FrozenModel):
     Two separate staleness flags so the warning emitter can pick the right
     text for each cause (avoiding "snapshot last updated now ago" when the
     snapshot itself just updated but a window already reset).
+
+    The per-source aggregation is already done in ``UsageSnapshot`` (windows
+    are freshest-wins; sessions are per-(session_id) latest cost within the
+    recency window). The render model just adds CLI-only concerns:
+    staleness flags and the ``now`` baseline for age phrases.
     """
 
     source_name: str
@@ -344,11 +243,23 @@ class _UsageRenderModel(FrozenModel):
     has_past_reset: bool
     snapshot_updated_at: int | None
     windows: dict[str, WindowSnapshot]
+    sessions: tuple[SessionCostRecord, ...] = ()
+    aggregate_cost: CostSnapshot = CostSnapshot()
+    since_seconds: int = 0
 
     @property
     def is_stale(self) -> bool:
         """Combined flag retained for JSON / format-template surfaces."""
         return self.is_age_stale or self.has_past_reset
+
+    @property
+    def current_session(self) -> SessionCostRecord | None:
+        """Most-recently-updated session, or None when sessions is empty."""
+        return self.sessions[0] if self.sessions else None
+
+    @property
+    def session_count(self) -> int:
+        return len(self.sessions)
 
 
 def _build_render_model(snapshot: UsageSnapshot, max_age: int, now: int) -> _UsageRenderModel:
@@ -368,46 +279,84 @@ def _build_render_model(snapshot: UsageSnapshot, max_age: int, now: int) -> _Usa
         has_past_reset=any(snap.resets_at is not None and snap.resets_at < now for snap in snapshot.windows.values()),
         snapshot_updated_at=snapshot.updated_at,
         windows=snapshot.windows,
+        sessions=snapshot.sessions,
+        aggregate_cost=snapshot.cost,
+        since_seconds=snapshot.since_seconds,
     )
 
 
-def _window_render_dict(snap: WindowSnapshot, now: int) -> dict[str, Any]:
-    """Window's snapshot fields plus computed seconds_until_reset / is_present."""
-    seconds_until_reset = None if snap.resets_at is None else max(0, snap.resets_at - now)
-    return {
-        **snap.model_dump(),
-        "seconds_until_reset": seconds_until_reset,
-        "is_present": snap.used_percentage is not None or snap.resets_at is not None,
-    }
-
-
 def _render_one_source_for_json(model: _UsageRenderModel, now: int) -> dict[str, Any]:
-    """JSON shape for a single source's snapshot. Window order = writer's insertion order."""
+    """JSON shape for a single source's snapshot.
+
+    The top-level ``cost`` is the aggregate across all sessions in the
+    recency window. The most recent session is repeated under
+    ``current_session`` (with full session-record fields) so callers can
+    distinguish "what's the current session's cost" from "what have I spent
+    in the last 24h". The full ``sessions`` array is included for callers
+    that want the full breakdown.
+    """
+    current_session = model.current_session
     out: dict[str, Any] = {
         "source": model.source_name,
         "updated_at": model.snapshot_updated_at,
         "is_stale": model.is_stale,
+        "since_seconds": model.since_seconds,
+        "session_count": model.session_count,
+        "cost": model.aggregate_cost.model_dump(),
+        "current_session": (
+            session_render_dict(current_session, now) if current_session is not None else empty_current_session_dict()
+        ),
+        "sessions": [session_render_dict(s, now) for s in model.sessions],
     }
     for key, snap in model.windows.items():
-        out[key] = _window_render_dict(snap, now)
+        out[key] = window_render_dict(snap, now)
     return out
+
+
+def _flatten_current_session_for_template(session: SessionCostRecord | None, now: int) -> dict[str, str]:
+    """Flatten one session into ``current_session.*`` keys (empty strings when absent).
+
+    Keeping the same key set populated whether or not a session is present
+    lets format-template authors reference ``{current_session.cost.total_cost_usd}``
+    without a KeyError on cost-free snapshots.
+    """
+    cost_dump = (session.cost if session is not None else CostSnapshot()).model_dump()
+    flat: dict[str, str] = {
+        "current_session.session_id": session.session_id if session is not None else "",
+        "current_session.first_event_at": str(session.first_event_at) if session is not None else "",
+        "current_session.last_event_at": str(session.last_event_at) if session is not None else "",
+        "current_session.age_seconds": (str(max(0, now - session.last_event_at)) if session is not None else ""),
+    }
+    for cost_field, cost_value in cost_dump.items():
+        flat[f"current_session.cost.{cost_field}"] = _stringify_for_template(cost_value)
+    return flat
 
 
 def _flatten_primary_for_template(model: _UsageRenderModel, now: int) -> dict[str, str]:
     """Flatten the freshest source's render model for format-template substitution.
 
     The format-template surface is intentionally simple: it reflects the
-    primary (freshest) source's windows at top level. Window keys come from
-    the writer; if a writer wants format-template support it must emit
-    identifier-safe keys (Python's ``str.format`` parses them as identifiers).
-    Multi-source consumers should use ``--format json``.
+    primary (freshest) source at top level. Window keys come from the
+    writer; if a writer wants format-template support it must emit
+    identifier-safe keys (Python's ``str.format`` parses them as
+    identifiers). Multi-source consumers should use ``--format json``.
+
+    ``cost.*`` is the aggregate across the recency window (sum of each
+    field across sessions). ``current_session.*`` is the latest session.
+    Both surfaces are always populated (empty string when absent) so
+    referencing them never KeyErrors.
     """
     flat: dict[str, str] = {
         "source": model.source_name,
         "now": str(now),
         "is_stale": str(model.is_stale).lower(),
         "updated_at": "" if model.snapshot_updated_at is None else str(model.snapshot_updated_at),
+        "since_seconds": str(model.since_seconds),
+        "session_count": str(model.session_count),
     }
+    for cost_field, cost_value in model.aggregate_cost.model_dump().items():
+        flat[f"cost.{cost_field}"] = _stringify_for_template(cost_value)
+    flat.update(_flatten_current_session_for_template(model.current_session, now))
     for key, snap in model.windows.items():
         for sub_key, value in _window_to_template_values(snap, now).items():
             flat[f"{key}.{sub_key}"] = value
@@ -415,22 +364,39 @@ def _flatten_primary_for_template(model: _UsageRenderModel, now: int) -> dict[st
 
 
 def _write_source_section(model: _UsageRenderModel, now: int, header: str) -> bool:
-    """Render one source's window lines (always preceded by a ``[source]`` header).
+    """Render one source's section: header, session/total lines, window lines.
 
-    Window order is the writer's insertion order. The line label is the
-    window's ``label`` field if present, else the literal key.
-    Returns True if any window with a percentage was rendered (drives the
-    catch-all hint downstream).
+    Layout::
+
+      [source]
+      session <id-prefix>: $X.YY (<age> ago)            current session, if any
+      total: $A.BB across N sessions in last <since>    only when N > 1
+      <window-label>: <pct>% used, <reset-phrase>       one per populated window
+
+    Returns True if anything renderable was emitted -- this gates the
+    catch-all "no usage data" hint and the per-source staleness warnings
+    downstream. An API-key session that has cost but never gets
+    rate_limits should count as data.
     """
     write_human_line(header)
-    any_with_percentage = False
+    any_renderable = False
+    current_session = model.current_session
+    if current_session is not None:
+        session_line = _format_session_line(current_session, now)
+        if session_line is not None:
+            write_human_line(session_line)
+            any_renderable = True
+    if model.session_count > 1:
+        total_line = _format_total_line(model.aggregate_cost, model.session_count, model.since_seconds)
+        if total_line is not None:
+            write_human_line(total_line)
+            any_renderable = True
     for key, snap in model.windows.items():
         if snap.used_percentage is None and snap.resets_at is None:
             continue
         write_human_line(_format_human_line(snap.label or key, snap, now))
-        if snap.used_percentage is not None:
-            any_with_percentage = True
-    return any_with_percentage
+        any_renderable = True
+    return any_renderable
 
 
 def _emit_output(
@@ -438,6 +404,7 @@ def _emit_output(
     output_format: OutputFormat,
     format_template: str | None,
     now: int,
+    since_seconds: int,
 ) -> None:
     """Write output for zero or more sources, freshest-first.
 
@@ -446,8 +413,7 @@ def _emit_output(
     (b) matches the existing stale-cache warning's channel, and (c) carries
     actionable info regardless of which output format the caller chose.
     Two no-data cases trigger it: zero sources (no events files anywhere)
-    and "every source's events lack used_percentage" (renders as percentage-
-    less window lines, but still actionable for the user).
+    and "every source's events lack used_percentage AND lack cost".
     """
     if format_template is not None:
         # Format templates always reference the primary (freshest) source's
@@ -461,6 +427,9 @@ def _emit_output(
                 has_past_reset=False,
                 snapshot_updated_at=None,
                 windows={},
+                sessions=(),
+                aggregate_cost=CostSnapshot(),
+                since_seconds=since_seconds,
             )
             line = render_format_template(format_template, _flatten_primary_for_template(empty, now))
         else:
@@ -476,13 +445,14 @@ def _emit_output(
         case OutputFormat.JSON | OutputFormat.JSONL:
             payload: dict[str, Any] = {
                 "now": now,
+                "since_seconds": since_seconds,
                 "sources": [_render_one_source_for_json(model, now) for _, model in snapshots_with_models],
             }
             emit_final_json(payload)
         case OutputFormat.HUMAN:
             if not snapshots_with_models:
                 return
-            any_with_percentage_anywhere = False
+            any_renderable_anywhere = False
             # Two distinct stale reasons, tracked separately so the warning text matches the cause:
             #   age_stale_sources: snapshot file hasn't been refreshed in a while.
             #   reset_stale_sources: at least one window's resets_at is in the past, so the
@@ -493,15 +463,15 @@ def _emit_output(
             for index, (_, model) in enumerate(snapshots_with_models):
                 if index > 0:
                     write_human_line("")
-                section_had_percentage = _write_source_section(model, now, f"[{model.source_name}]")
-                any_with_percentage_anywhere = any_with_percentage_anywhere or section_had_percentage
-                if not section_had_percentage or model.snapshot_updated_at is None:
+                section_had_renderable = _write_source_section(model, now, f"[{model.source_name}]")
+                any_renderable_anywhere = any_renderable_anywhere or section_had_renderable
+                if not section_had_renderable or model.snapshot_updated_at is None:
                     continue
                 if model.is_age_stale:
                     age_stale_sources.append((model.source_name, max(0, now - model.snapshot_updated_at)))
                 if model.has_past_reset:
                     reset_stale_sources.append(model.source_name)
-            if not any_with_percentage_anywhere:
+            if not any_renderable_anywhere:
                 logger.warning(_NO_DATA_HINT)
             for source_name, age_seconds in age_stale_sources:
                 logger.warning(
@@ -518,22 +488,88 @@ def _emit_output(
             assert_never(unreachable)
 
 
-@click.command("usage")
+def _flag_form_for_param(ctx: click.Context, param_name: str) -> str:
+    """Return the canonical ``--flag`` form for a click param name.
+
+    Click's param ``name`` can diverge from the visible CLI switch (e.g.
+    ``optgroup.option("--format", "output_format", ...)`` stores its value
+    under ``output_format`` but the user types ``--format``). To produce
+    accurate error messages we look up the actual long-form switch from
+    the command's parameter list (``param.opts`` is declared on
+    ``click.Parameter`` and present on both ``Option`` and ``Argument``);
+    for params without a ``--``-form (i.e. positional arguments) we fall
+    back to the hyphenated name.
+    """
+    for param in ctx.command.params:
+        if param.name != param_name:
+            continue
+        long_opts = [opt for opt in param.opts if opt.startswith("--")]
+        if long_opts:
+            return long_opts[0]
+        break
+    return f"--{param_name.replace('_', '-')}"
+
+
+def _reject_group_options_when_subcommand_invoked(ctx: click.Context) -> None:
+    """Raise ``UserInputError`` if any group-level option was explicitly passed.
+
+    Click parses ``mngr usage --local wait --until X`` as: ``--local`` on the
+    group, ``--until`` on the subcommand. Our group early-returns on subcommand
+    so ``--local`` would silently disappear, which is a UX trap (the user
+    clearly meant for ``--local`` to scope the wait). Detect explicit
+    command-line params via ``ctx.get_parameter_source`` and tell the user to
+    move them after the subcommand.
+    """
+    explicit_param_names = [
+        name for name in ctx.params if ctx.get_parameter_source(name) == click.core.ParameterSource.COMMANDLINE
+    ]
+    if not explicit_param_names:
+        return
+    flag_forms = sorted(_flag_form_for_param(ctx, name) for name in explicit_param_names)
+    subcommand = ctx.invoked_subcommand
+    raise UserInputError(
+        f"Options {', '.join(flag_forms)} are not supported on `mngr usage` when a "
+        f"subcommand is invoked (they would be silently ignored). Pass them after "
+        f"`{subcommand}` instead: `mngr usage {subcommand} <options>`."
+    )
+
+
+@click.group(name="usage", invoke_without_command=True)
 @click.option(
     "--max-age",
     default=None,
     help="Stale-warning threshold (e.g. '300', '5m', '2h'). Default: from plugin config.",
+)
+@click.option(
+    "--since",
+    default=None,
+    help="Recency window for per-session cost aggregation (e.g. '24h', '7d'). Sessions whose "
+    "last event is older are excluded from the rendered total. Default: from plugin config (24h).",
+)
+@add_agent_filter_options
+@optgroup.option(
+    "--provider",
+    multiple=True,
+    help="Show only agents from the given provider(s) (repeatable, e.g. --provider local)",
 )
 @add_common_options
 @click.pass_context
 def usage(ctx: click.Context, **kwargs: Any) -> None:
     """Show rolling-window usage / quota data captured by an agent's statusline.
 
-    Walks ``<host_dir>/agents/*/events/<source>/rate_limits/events.jsonl``
-    (matching the same convention ``mngr transcript`` uses for
-    ``common_transcript``), parses the freshest event per source, picks the
-    most recent across sources, and renders.
+    Enumerates agents via ``list_agents`` (same machinery, filters, and speed
+    profile as ``mngr list``), reads each agent's ``events/<source>/
+    usage/events.jsonl`` via the events API (so remote agents work the
+    same as local), and renders one section per source: a current-session
+    cost line, an aggregate-total line (when there's more than one
+    recent session), and one line per populated rate-limit window.
+
+    When invoked without a subcommand, prints the current snapshot. Use
+    ``mngr usage wait`` to block until a CEL predicate matches.
     """
+    if ctx.invoked_subcommand is not None:
+        _reject_group_options_when_subcommand_invoked(ctx)
+        return
     mngr_ctx, output_opts, opts = setup_command_context(
         ctx=ctx,
         command_name="usage",
@@ -542,41 +578,348 @@ def usage(ctx: click.Context, **kwargs: Any) -> None:
     )
     plugin_config = mngr_ctx.get_plugin_config("usage", UsagePluginConfig)
 
-    max_age_override = _parse_max_age(opts.max_age)
+    max_age_override = _parse_optional_duration(opts.max_age)
     effective_max_age = max_age_override if max_age_override is not None else plugin_config.max_age_seconds
+    since_override = _parse_optional_duration(opts.since)
+    effective_since = since_override if since_override is not None else plugin_config.since_seconds
 
-    snapshots = _collapse_by_source(_gather_snapshots(mngr_ctx.config.default_host_dir))
+    include_filters, exclude_filters = build_agent_filter_cel(opts, mngr_ctx.concurrency_group)
+    provider_names = opts.provider if opts.provider else None
     now = int(time.time())
+    snapshots = gather_usage_snapshots(
+        mngr_ctx,
+        include_filters=include_filters,
+        exclude_filters=exclude_filters,
+        provider_names=provider_names,
+        since_seconds=effective_since,
+        now=now,
+    )
 
-    # One render model per source (freshest snapshot for that source), sorted
-    # freshest-first across sources. Tiebreak by source_name so the order is
-    # stable in tests.
+    # One render model per source (already collapsed in the aggregation pipeline),
+    # sorted freshest-first. Tiebreak by source_name so the order is stable in tests.
     snapshots_with_models = sorted(
         ((s, _build_render_model(s, effective_max_age, now)) for s in snapshots),
         key=lambda sm: (sm[0].updated_at, sm[0].source_name),
         reverse=True,
     )
-    _emit_output(snapshots_with_models, output_opts.output_format, output_opts.format_template, now)
+    _emit_output(
+        snapshots_with_models,
+        output_opts.output_format,
+        output_opts.format_template,
+        now,
+        effective_since,
+    )
 
 
 CommandHelpMetadata(
     key="usage",
     one_line_description="Show rolling-window usage / quota data from agent statusline events",
-    synopsis="mngr usage [OPTIONS]",
+    synopsis="mngr usage [OPTIONS] [COMMAND]",
     description="""Reports rolling-window usage / quota data captured by an agent's
 statusline.
 
-This command is agent-agnostic: it walks ``<host_dir>/agents/*/events/<source>/
-rate_limits/events.jsonl`` and renders the most recent event. The pattern
-mirrors how ``mngr transcript`` discovers ``common_transcript`` events --
-writer plugins emit events to the conventional path; ``mngr usage`` discovers
-them automatically without any agent-specific knowledge.""",
+Agent-agnostic and host-agnostic: enumerates matching agents via
+``list_agents`` (same machinery and filter vocabulary as ``mngr list``) and
+reads each agent's ``events/<source>/usage/events.jsonl`` via the
+events API. Local and remote agents are read uniformly; the writer plugin
+chooses the ``<source>`` segment.
+
+Per-source aggregation:
+
+- Rate-limit windows track an account-level counter, so the freshest reading
+  across all agents wins.
+- Cost is per-session and resets when a new session starts, so we keep one
+  record per ``session_id`` and aggregate across sessions within the
+  ``--since`` recency window (default 24h).
+- ``current_session`` is the most-recently-updated session in that window.""",
     examples=(
         ("Show current usage", "mngr usage"),
+        ("Local agents only", "mngr usage --local"),
+        ("Specific providers", "mngr usage --provider local --provider modal"),
+        ("Aggregate cost across the last week", "mngr usage --since 7d"),
         ("Treat the snapshot as stale after 60s (warning only)", "mngr usage --max-age 60"),
         ("Machine-readable output", "mngr usage --format json"),
-        ("Custom format template", "mngr usage --format '{five_hour.used_percentage}/{seven_day.used_percentage}'"),
+        (
+            "Custom format template (aggregate cost + current session)",
+            "mngr usage --format '{cost.total_cost_usd} ({current_session.session_id})'",
+        ),
     ),
 ).register()
 
 add_pager_help_option(usage)
+
+
+# =============================================================================
+# `mngr usage wait` subcommand
+# =============================================================================
+
+
+class UsageWaitCliOptions(CommonCliOptions, AgentFilterCliOptions):
+    """Options for the ``mngr usage wait`` subcommand.
+
+    Inherits the common output options and the standard agent-filter
+    vocabulary (``--include``, ``--exclude``, ``--local``, ``--provider``,
+    ``--project``, ``--label``, ...) so a wait can scope to the same
+    agent set ``mngr usage`` would consider.
+
+    ``until_filters`` (from ``--until``) is the predicate vocabulary --
+    a list of CEL expressions, all of which must evaluate true against
+    a single source's CEL context for the wait to succeed. See
+    ``api.build_source_cel_context`` for the shape that's exposed. Users
+    can scope matching to a specific writer via the top-level ``source``
+    field in CEL (e.g. ``source == "claude" && five_hour.used_percentage
+    < 50``).
+    """
+
+    until_filters: tuple[str, ...]
+    provider: tuple[str, ...]
+    timeout: str | None
+    interval: str
+    since: str | None
+
+
+@usage.command("wait")
+@optgroup.group("Predicate")
+@optgroup.option(
+    "--until",
+    "until_filters",
+    multiple=True,
+    required=True,
+    help="CEL expression that must evaluate true for some source to win the wait "
+    "[repeatable, all must match]. The CEL context is the per-source dict from "
+    "`mngr usage --format json` (see help description for shape).",
+)
+@optgroup.group("Wait options")
+@optgroup.option(
+    "--timeout",
+    default=None,
+    help="Maximum time to wait (e.g. '30s', '5m', '1h'). Default: wait forever.",
+)
+@optgroup.option(
+    "--interval",
+    default="30s",
+    show_default=True,
+    help="Poll interval (e.g. '15s', '1m'). The usage snapshot is rebuilt every interval. "
+    "Default of 30s suits multi-hour windows; tighten for short-window predicates.",
+)
+@optgroup.option(
+    "--since",
+    default=None,
+    help="Recency window for per-session cost aggregation (e.g. '24h', '7d'). Affects "
+    "`cost.*` aggregate fields in the CEL context. Default: from plugin config (24h).",
+)
+@add_agent_filter_options
+@optgroup.option(
+    "--provider",
+    multiple=True,
+    help="Restrict to agents from the given provider(s) (repeatable, e.g. --provider local).",
+)
+@add_common_options
+@click.pass_context
+def wait(ctx: click.Context, **kwargs: Any) -> None:
+    """Block until a usage snapshot's CEL context satisfies all --until filters.
+
+    Polls ``gather_usage_snapshots`` every ``--interval`` and evaluates each
+    source's CEL context (same shape as ``mngr usage --format json`` source
+    entries) against every ``--until`` expression. The first source for
+    which all predicates evaluate true wins; the command exits 0.
+
+    Exit codes match ``mngr wait``:
+      0 - A source matched all --until filters.
+      1 - Error.
+      2 - Timed out.
+    """
+    mngr_ctx, output_opts, opts = setup_command_context(
+        ctx=ctx,
+        command_name="usage wait",
+        command_class=UsageWaitCliOptions,
+        is_format_template_supported=False,
+    )
+    plugin_config = mngr_ctx.get_plugin_config("usage", UsagePluginConfig)
+
+    include_filters, exclude_filters = build_agent_filter_cel(opts, mngr_ctx.concurrency_group)
+    provider_names = opts.provider if opts.provider else None
+
+    until_programs, _unused_excludes = compile_cel_filters(opts.until_filters, exclude_filters=())
+
+    timeout_seconds = parse_duration_to_seconds(opts.timeout) if opts.timeout is not None else None
+    interval_seconds = parse_duration_to_seconds(opts.interval)
+    since_override = _parse_optional_duration(opts.since)
+    effective_since = since_override if since_override is not None else plugin_config.since_seconds
+
+    emit_info(
+        f"Waiting for usage predicate (poll {opts.interval}"
+        f"{', timeout ' + opts.timeout if opts.timeout is not None else ''}"
+        ")",
+        output_opts.output_format,
+    )
+
+    try:
+        result = wait_for_usage(
+            poll_fn=lambda: gather_usage_snapshots(
+                mngr_ctx,
+                include_filters=include_filters,
+                exclude_filters=exclude_filters,
+                provider_names=provider_names,
+                since_seconds=effective_since,
+            ),
+            until_filters=until_programs,
+            timeout_seconds=timeout_seconds,
+            interval_seconds=interval_seconds,
+        )
+    except KeyboardInterrupt:
+        logger.debug("Received keyboard interrupt")
+        ctx.exit(EXIT_CODE_ERROR)
+        return
+
+    if result.is_matched:
+        _emit_match_state_change(result, output_opts.output_format)
+    _output_wait_result(result, output_opts.output_format)
+    if result.is_matched:
+        ctx.exit(EXIT_CODE_SUCCESS)
+    elif result.is_timed_out:
+        ctx.exit(EXIT_CODE_TIMEOUT)
+    else:
+        ctx.exit(EXIT_CODE_ERROR)
+
+
+def _emit_match_state_change(result: WaitForUsageResult, output_format: OutputFormat) -> None:
+    """Emit the match transition in ``mngr_wait``'s ``state_change`` JSONL shape.
+
+    The match is the only state change ``wait_for_usage`` produces: at most
+    once per call, ``matched_source`` flips from None to a ``source_name``.
+    Reusing ``mngr_wait``'s envelope means downstream JSONL consumers see one
+    consistent shape across both wait commands.
+    """
+    match output_format:
+        case OutputFormat.JSONL:
+            emit_event(
+                "state_change",
+                {
+                    "field": "matched_source",
+                    "old_value": None,
+                    "new_value": result.matched_source,
+                    "elapsed_seconds": result.elapsed_seconds,
+                },
+                OutputFormat.JSONL,
+            )
+        case OutputFormat.HUMAN:
+            write_human_line(
+                "matched_source changed: None -> {} (after {:.1f}s)",
+                result.matched_source,
+                result.elapsed_seconds,
+            )
+        case OutputFormat.JSON:
+            # JSON mode: silent until the final result payload.
+            pass
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _output_wait_result(result: WaitForUsageResult, output_format: OutputFormat) -> None:
+    """Render the final wait result. JSON/JSONL emit one final record; human writes a summary line."""
+    payload = {
+        "is_matched": result.is_matched,
+        "is_timed_out": result.is_timed_out,
+        "matched_source": result.matched_source,
+        "elapsed_seconds": round(result.elapsed_seconds, 2),
+        "sources": [s.source_name for s in result.final_snapshots],
+    }
+    match output_format:
+        case OutputFormat.JSON:
+            emit_final_json(payload)
+        case OutputFormat.JSONL:
+            emit_event("result", payload, OutputFormat.JSONL)
+        case OutputFormat.HUMAN:
+            if result.is_matched:
+                write_human_line(
+                    "Matched on source '{}' after {:.1f}s",
+                    result.matched_source or "?",
+                    result.elapsed_seconds,
+                )
+            elif result.is_timed_out:
+                write_human_line("Timed out after {:.1f}s without match", result.elapsed_seconds)
+            else:
+                raise MngrError(
+                    f"wait_for_usage returned both is_matched=False and is_timed_out=False "
+                    f"(elapsed={result.elapsed_seconds:.2f}s)"
+                )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+CommandHelpMetadata(
+    key="usage.wait",
+    one_line_description="Block until a usage snapshot matches a CEL predicate",
+    synopsis="mngr usage wait --until CEL [--until CEL ...] [--timeout DURATION] [--interval DURATION]",
+    description="""Polls ``mngr usage`` snapshots until at least one source's CEL
+context satisfies every ``--until`` expression. Composable with shell:
+
+    mngr usage wait --until 'five_hour.used_percentage < 50 && five_hour.elapsed_percentage > 75' \\
+      && mngr message my-agent "ok, kick off the next batch"
+
+The CEL context per source mirrors one entry of ``mngr usage --format
+json``'s ``sources`` array. Window fields (under each window key, e.g.
+``five_hour``):
+
+- ``used_percentage``: from the writer.
+- ``resets_at`` / ``seconds_until_reset``: when the window resets.
+- ``window_seconds``: window duration (writer-provided; absent for
+  variable-duration windows like Claude's overage).
+- ``elapsed_seconds`` / ``elapsed_percentage``: derived from
+  ``window_seconds`` and ``seconds_until_reset``; absent when
+  ``window_seconds`` isn't emitted.
+
+Source-level fields:
+
+- ``cost.total_cost_usd`` / ``cost.total_duration_ms`` / ... : aggregate
+  across the recency window (sum across all sessions in the last
+  ``--since`` duration).
+- ``current_session.session_id``: most recently-active session's UUID.
+- ``current_session.cost.total_cost_usd`` / ... : the current session's
+  cost reading (for "wait until *this session* crosses $5").
+- ``session_count``: number of recent sessions contributing to the cost
+  aggregate.
+- ``sessions``: full list of session-cost records in the recency window.
+
+Exit codes:
+  0 - A source matched all --until filters.
+  1 - Error (invalid CEL, interrupt).
+  2 - Timed out.""",
+    examples=(
+        (
+            "Wait for 75% of the 5h window to elapse while at most 50% of the limit is used",
+            "mngr usage wait --until 'five_hour.elapsed_percentage > 75 && five_hour.used_percentage < 50'",
+        ),
+        (
+            "Restrict to Claude usage only (via CEL)",
+            "mngr usage wait --until 'source == \"claude\" && five_hour.used_percentage < 25'",
+        ),
+        (
+            "Bail out after an hour",
+            "mngr usage wait --until 'seven_day.used_percentage < 30' --timeout 1h",
+        ),
+        (
+            "Tighter poll for short-window predicates",
+            "mngr usage wait --until 'overage.is_using_overage == false' --interval 10s",
+        ),
+        (
+            "Wait until cumulative spend over the last 24h crosses $20",
+            "mngr usage wait --until 'cost.total_cost_usd > 20.0'",
+        ),
+        (
+            "Wait until the current session crosses $5",
+            "mngr usage wait --until 'current_session.cost.total_cost_usd > 5.0'",
+        ),
+        (
+            "Aggregate cost over the last week instead of 24h",
+            "mngr usage wait --until 'cost.total_cost_usd > 100.0' --since 7d",
+        ),
+    ),
+    see_also=(
+        ("usage", "Show the current snapshot"),
+        ("wait", "Wait on agent/host lifecycle state (unrelated)"),
+    ),
+).register()
+
+add_pager_help_option(wait)

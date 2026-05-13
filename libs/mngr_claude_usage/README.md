@@ -1,34 +1,73 @@
 # imbue-mngr-claude-usage
 
-Claude data provider for `mngr usage`. Two responsibilities:
-
-1. **Capture**: implements `claude_extra_per_agent_settings` (from `mngr_claude`) to install
-   a tiny statusline shim into each per-agent `<work_dir>/.claude/settings.local.json`. The
-   shim wraps any pre-existing user `statusLine.command` and forwards the JSON snapshot
-   Claude Code sends on every render to a per-agent rate-limits events file at
-   `$MNGR_AGENT_STATE_DIR/events/claude/rate_limits/events.jsonl`. After the first
-   successful API response of the session, that snapshot includes `rate_limits`
-   (Claude.ai subscriptions only); we emit one JSONL event per render.
-
-2. **Read**: implements `current_usage_snapshot` (from `mngr_usage`) by walking all
-   per-agent rate-limits events files on the host and returning the freshest event
-   reshaped as a `UsageSnapshot`.
-
-The `mngr usage` CLI itself lives in `imbue-mngr-usage` and is agent-agnostic;
-it just calls the hook and renders. Other agent types can plug in by implementing
-the same hook against their own data.
+Claude data provider for `mngr usage`. Single responsibility: install a tiny
+statusline shim into each Claude agent so each render appends one event to
+`$MNGR_AGENT_STATE_DIR/events/claude/usage/events.jsonl`. The event
+carries three things from the Claude Code statusline payload: `rate_limits`
+(Pro/Max only), `cost` (always), and `session_id` (always). The
+`mngr usage` CLI walks those events files itself (see `imbue-mngr-usage`).
 
 ## How the pieces fit
 
 ```
+mngr_claude_usage's on_before_provisioning hookimpl
+  └─→ writes <work_dir>/.claude/settings.local.json statusLine.command
+  └─→ installs <state_dir>/commands/claude_statusline.sh (the shim)
+  └─→ installs <state_dir>/commands/claude_usage_writer.sh (the writer)
+  └─→ captures any pre-existing user statusLine.command into
+      <state_dir>/commands/user_statusline_cmd (the sidecar)
+
 Claude Code statusline render (every turn)
   └─→ <work_dir>/.claude/settings.local.json's statusLine.command
-        └─→ claude_statusline.sh  (our shim)
-              ├─→ claude_rate_limits_writer.sh
-              │     └─→ events/claude/rate_limits/events.jsonl  (append one event)
-              └─→ user's pre-existing statusline command  (chain through)
+        └─→ claude_statusline.sh
+              ├─→ claude_usage_writer.sh
+              │     └─→ events/claude/usage/events.jsonl (append one event)
+              └─→ user's pre-existing statusLine.command (chain through, if any)
 
 mngr usage
-  └─→ pluggy.hook.current_usage_snapshot
-        └─→ this plugin: walk agents, read events, return freshest snapshot
+  └─→ list_agents (mngr core's CEL-filterable enumeration)
+        └─→ for each matching agent: scan events, aggregate by (source, session_id),
+            render per-session costs + freshest rate limits
 ```
+
+All file I/O goes through `host.read_text_file` / `host.write_file`, so the
+provisioner works for local **and** remote agents (Modal, vps_docker, lima,
+etc.).
+
+## What gets captured under each auth mode
+
+The Claude Code statusline payload's contents depend on how the user is
+authenticated:
+
+| Field         | Pro/Max subscription                                | API key (ANTHROPIC_API_KEY) |
+| ------------- | --------------------------------------------------- | --------------------------- |
+| `rate_limits` | Present after the first API response of the session | Not emitted at all          |
+| `cost`        | Present                                             | Present                     |
+| `session_id`  | Present                                             | Present                     |
+
+So `mngr usage` shows rate-limit windows only for subscribers, but
+cost-per-session works under both auth modes. The writer emits one event
+whenever **either** `rate_limits` or `cost` is present -- so an API-key user
+still gets cost tracking and CEL predicates like
+`cost.total_cost_usd > 5.0` continue to work.
+
+`session_id` is carried alongside cost to anchor the cost reading to a
+specific Claude Code session. Cost resets per session, so a delta across
+snapshots is only meaningful within one `session_id`.
+
+## Caveat: multiple Pro/Max accounts share the `claude` source
+
+What's **not** filtered is the case where multiple Pro/Max accounts
+contribute to the same `claude` source -- the statusline payload has no
+per-account identifier, so `mngr usage` can't tell "used 5h: 73%" from
+account A apart from "5h: 9%" from account B. The collapse-to-freshest rule
+will silently mix them.
+
+This is rare in practice (one user = one Anthropic account), but if you run
+multiple Claude Code sessions logged into different Pro/Max accounts, treat
+`mngr usage` as ambiguous: the "freshest" reading is for the last-rendered
+account, not for any specific one. There's no field in the payload that would
+let us label or warn from inside the writer; the only paths to resolution are
+(a) capture auth-source from a different surface (e.g. Claude Code hooks
+expose `apiKeySource` in their input -- not implemented here) or (b) shard the
+source name per account via writer config (also not implemented).
