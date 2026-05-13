@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import overload
+
 from pydantic import Field
 
 from imbue.imbue_common.frozen_model import FrozenModel
@@ -15,7 +17,8 @@ class UsagePluginConfig(PluginConfig):
         "updated_at is older than this, `mngr usage` prints a stale-snapshot warning. "
         "Reader-only -- this plugin doesn't capture data, it walks events files "
         "produced by writer plugins (one event per provisioned agent's render) and "
-        "renders the freshest.",
+        "aggregates them per-source (rate-limit windows reduce freshest-wins; "
+        "cost is grouped per session_id and filtered to a recency window).",
     )
     since_seconds: int = Field(
         default=86400,
@@ -119,23 +122,26 @@ class SessionCostRecord(FrozenModel):
     last_event_at: int = Field(description="Unix timestamp of the most recent event seen for this session.")
 
 
-def _sum_optional_floats(values: list[float | None]) -> float | None:
+@overload
+def _sum_optional(values: list[int | None]) -> int | None: ...
+
+
+@overload
+def _sum_optional(values: list[float | None]) -> float | None: ...
+
+
+def _sum_optional(values: list[int | None] | list[float | None]) -> int | float | None:
     """Sum non-None values; return None when all inputs are None.
 
     Treats None as 'missing data' rather than zero. If any value is present
     we sum the present ones (a None doesn't drag the total to None) -- this
     matches the user-facing 'how much have I spent' question, where one
     session missing a sub-field shouldn't black-hole the whole aggregate.
-    """
-    present = [v for v in values if v is not None]
-    return sum(present) if present else None
 
-
-def _sum_optional_ints(values: list[int | None]) -> int | None:
-    """Integer-typed twin of ``_sum_optional_floats`` -- the typed CostSnapshot
-    fields are split between int (durations / line counts) and float (USD),
-    so we need separate helpers to keep the aggregate's field types matching
-    the per-session field types (no implicit int->float widening).
+    Overloaded for ``int`` and ``float`` separately so the aggregate's field
+    types match the per-session field types in ``CostSnapshot`` (durations /
+    line counts stay int; USD stays float). The runtime implementation is
+    type-agnostic; only the static-type surface bifurcates.
     """
     present = [v for v in values if v is not None]
     return sum(present) if present else None
@@ -189,20 +195,17 @@ class UsageSnapshot(FrozenModel):
         when ``sessions`` is empty. The same field semantics as a single
         session's cost, so CEL predicates like ``cost.total_cost_usd > 5.0``
         work both for per-session and aggregate contexts (just at a different
-        scope).
+        scope). When ``sessions`` has exactly one entry the aggregate equals
+        that one session's reading -- by design; consumers that want
+        per-session data should read ``sessions`` directly.
         """
         return CostSnapshot(
-            total_cost_usd=_sum_optional_floats([s.cost.total_cost_usd for s in self.sessions]),
-            total_duration_ms=_sum_optional_ints([s.cost.total_duration_ms for s in self.sessions]),
-            total_api_duration_ms=_sum_optional_ints([s.cost.total_api_duration_ms for s in self.sessions]),
-            total_lines_added=_sum_optional_ints([s.cost.total_lines_added for s in self.sessions]),
-            total_lines_removed=_sum_optional_ints([s.cost.total_lines_removed for s in self.sessions]),
+            total_cost_usd=_sum_optional([s.cost.total_cost_usd for s in self.sessions]),
+            total_duration_ms=_sum_optional([s.cost.total_duration_ms for s in self.sessions]),
+            total_api_duration_ms=_sum_optional([s.cost.total_api_duration_ms for s in self.sessions]),
+            total_lines_added=_sum_optional([s.cost.total_lines_added for s in self.sessions]),
+            total_lines_removed=_sum_optional([s.cost.total_lines_removed for s in self.sessions]),
         )
-
-    @property
-    def current_session(self) -> SessionCostRecord | None:
-        """The most recently-updated session, or None when no sessions are in the window."""
-        return self.sessions[0] if self.sessions else None
 
     @property
     def session_count(self) -> int:

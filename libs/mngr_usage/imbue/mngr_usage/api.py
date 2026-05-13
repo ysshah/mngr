@@ -44,6 +44,7 @@ from pydantic import PrivateAttr
 from pydantic import ValidationError
 
 from imbue.imbue_common.frozen_model import FrozenModel
+from imbue.imbue_common.model_update import to_update
 from imbue.imbue_common.mutable_model import MutableModel
 from imbue.imbue_common.pure import pure
 from imbue.mngr.api.events import discover_event_sources
@@ -136,10 +137,16 @@ def _windows_from_event(event: dict[str, Any]) -> dict[str, WindowSnapshot]:
 def _cost_from_event(event: dict[str, Any]) -> CostSnapshot | None:
     """Reshape an event's ``cost`` payload into a CostSnapshot, or None if absent.
 
-    Cost is writer-supplied and mirrors Claude Code's statusline cost shape;
-    unknown fields are dropped by pydantic's default behavior. A non-dict
-    ``cost`` value is treated as "no cost data" rather than a hard error,
-    matching the lenient stance we take for windows.
+    Cost is writer-supplied and mirrors Claude Code's statusline cost shape.
+    ``CostSnapshot`` inherits ``FrozenModel``'s ``extra="forbid"``, so any
+    unknown field in the payload raises ``ValidationError``; we catch it and
+    return None, dropping the whole cost block rather than just the unknown
+    field. Writer/reader are assumed lockstep (same monorepo) -- surfaces
+    drift rather than masking it, mirroring the stance ``_windows_from_event``
+    takes for window dicts.
+
+    A non-dict ``cost`` value is treated as "no cost data" rather than a
+    hard error.
     """
     cost_payload = event.get("cost")
     if not isinstance(cost_payload, dict):
@@ -162,30 +169,6 @@ def _session_id_from_event(event: dict[str, Any]) -> str | None:
 # =============================================================================
 
 
-class _SessionAccumulator(MutableModel):
-    """Per-session running state during aggregation.
-
-    Tracks first/last event timestamps and the most recent cost reading.
-    Mutable on purpose: the aggregator updates one of these per event, then
-    freezes them into ``SessionCostRecord`` instances at the end. Using a
-    mutable scratchpad here avoids constructing N immutable copies as we
-    walk a long events file.
-    """
-
-    session_id: str
-    cost: CostSnapshot
-    first_event_at: int
-    last_event_at: int
-
-    def to_record(self) -> SessionCostRecord:
-        return SessionCostRecord(
-            session_id=self.session_id,
-            cost=self.cost,
-            first_event_at=self.first_event_at,
-            last_event_at=self.last_event_at,
-        )
-
-
 def _build_snapshot_for_source(
     source_name: str,
     events: list[dict[str, Any]],
@@ -194,6 +177,15 @@ def _build_snapshot_for_source(
     now: int,
 ) -> UsageSnapshot | None:
     """Aggregate one source's parsed events into a UsageSnapshot.
+
+    Every event must carry a non-empty ``session_id``. Events that don't
+    are dropped with a warning log (naming source and event_id) --
+    ``session_id`` is the keying field for cost aggregation, and a writer
+    can't usefully participate without supplying it. The bundled Claude
+    writer always emits it; any future writer must do the same (synthesize
+    a stable per-session identifier if the upstream tool doesn't have
+    one). This makes the contract simple: every event has a session_id,
+    plus rate_limits or cost (or both) as payload.
 
     Single pass over the events list (caller already parsed JSON):
     - Windows: keep the freshest event's rate_limits payload (the rate-limit
@@ -210,12 +202,25 @@ def _build_snapshot_for_source(
     window).
     """
     cutoff = now - since_seconds
-    session_accumulators: dict[str, _SessionAccumulator] = {}
+    session_records: dict[str, SessionCostRecord] = {}
     freshest_windows_timestamp = -1
     freshest_windows: dict[str, WindowSnapshot] = {}
     max_timestamp = -1
 
     for event in events:
+        session_id = _session_id_from_event(event)
+        if session_id is None:
+            # session_id is a required field on every event; the bundled Claude
+            # writer always emits it, so a missing one means writer/reader drift
+            # or a hand-edited events file. Warn (not debug) so the user sees
+            # data getting silently dropped rather than discovering it via
+            # missing rows in `mngr usage`.
+            logger.warning(
+                "Dropping event without session_id from source {} (event_id={})",
+                source_name,
+                event.get("event_id"),
+            )
+            continue
         timestamp = _parse_iso_timestamp(event.get("timestamp"))
         if timestamp is None:
             continue
@@ -227,14 +232,13 @@ def _build_snapshot_for_source(
             freshest_windows_timestamp = timestamp
             freshest_windows = windows
 
-        session_id = _session_id_from_event(event)
         cost = _cost_from_event(event)
-        if session_id is None or cost is None:
+        if cost is None:
             continue
 
-        existing = session_accumulators.get(session_id)
+        existing = session_records.get(session_id)
         if existing is None:
-            session_accumulators[session_id] = _SessionAccumulator(
+            session_records[session_id] = SessionCostRecord(
                 session_id=session_id,
                 cost=cost,
                 first_event_at=timestamp,
@@ -242,18 +246,23 @@ def _build_snapshot_for_source(
             )
             continue
         # Cost reading wins by timestamp; first/last bracket all observed events for this session.
-        if timestamp >= existing.last_event_at:
-            existing.cost = cost
-            existing.last_event_at = timestamp
-        if timestamp < existing.first_event_at:
-            existing.first_event_at = timestamp
+        # Building a fresh immutable record per update is cheap at our scale
+        # (events files are <1MB after thousands of renders) and keeps the
+        # session_records dict typed as the concrete SessionCostRecord that
+        # eventually feeds UsageSnapshot.sessions.
+        new_cost = cost if timestamp >= existing.last_event_at else existing.cost
+        session_records[session_id] = existing.model_copy_update(
+            to_update(existing.field_ref().cost, new_cost),
+            to_update(existing.field_ref().first_event_at, min(existing.first_event_at, timestamp)),
+            to_update(existing.field_ref().last_event_at, max(existing.last_event_at, timestamp)),
+        )
 
     if max_timestamp < 0:
         return None
 
-    in_window = [a for a in session_accumulators.values() if a.last_event_at >= cutoff]
-    in_window.sort(key=lambda a: a.last_event_at, reverse=True)
-    sessions = tuple(a.to_record() for a in in_window)
+    in_window = [r for r in session_records.values() if r.last_event_at >= cutoff]
+    in_window.sort(key=lambda r: r.last_event_at, reverse=True)
+    sessions = tuple(in_window)
 
     if not freshest_windows and not sessions:
         return None
@@ -349,21 +358,6 @@ def session_render_dict(session: SessionCostRecord, now: int) -> dict[str, Any]:
     }
 
 
-def empty_current_session_dict() -> dict[str, Any]:
-    """Default current_session shape when no sessions are present.
-
-    Keeps the CEL/JSON surface stable: ``current_session.cost.total_cost_usd``
-    is always a queryable path, even when the source has no recent sessions.
-    """
-    return {
-        "session_id": None,
-        "cost": CostSnapshot().model_dump(),
-        "first_event_at": None,
-        "last_event_at": None,
-        "age_seconds": None,
-    }
-
-
 def build_source_cel_context(snapshot: UsageSnapshot, now: int) -> dict[str, Any]:
     """Build the per-source dict that ``mngr usage wait``'s ``--until`` CEL filters evaluate against.
 
@@ -375,22 +369,18 @@ def build_source_cel_context(snapshot: UsageSnapshot, now: int) -> dict[str, Any
 
     Top-level ``cost`` is the **aggregate** across the snapshot's sessions
     (sum of each numeric field), so predicates like ``cost.total_cost_usd
-    > 5.0`` mean 'I've spent more than $5 across recent sessions'. To
-    predicate on the most recent session specifically, use the
-    ``current_session.*`` paths (e.g. ``current_session.cost.total_cost_usd``).
-    ``current_session`` is always a dict -- it has None-valued fields when
-    no sessions are present -- so CEL paths don't need to guard for absence.
+    > 5.0`` mean 'I've spent more than $5 across recent sessions'. When
+    ``sessions`` has exactly one entry the aggregate equals that one
+    session's reading -- by design; consumers that need to dig into a
+    specific session should index ``sessions`` (e.g. ``sessions[0].
+    cost.total_cost_usd`` for the most recent one).
     """
-    current_session = snapshot.current_session
     ctx: dict[str, Any] = {
         "source": snapshot.source_name,
         "updated_at": snapshot.updated_at,
         "since_seconds": snapshot.since_seconds,
         "cost": snapshot.cost.model_dump(),
         "session_count": snapshot.session_count,
-        "current_session": (
-            session_render_dict(current_session, now) if current_session is not None else empty_current_session_dict()
-        ),
         "sessions": [session_render_dict(s, now) for s in snapshot.sessions],
     }
     for key, window in snapshot.windows.items():

@@ -33,7 +33,6 @@ from imbue.mngr.utils.cel_utils import compile_cel_filters
 from imbue.mngr.utils.duration import parse_duration_to_seconds
 from imbue.mngr_usage.api import WaitForUsageResult
 from imbue.mngr_usage.api import derive_elapsed
-from imbue.mngr_usage.api import empty_current_session_dict
 from imbue.mngr_usage.api import gather_usage_snapshots
 from imbue.mngr_usage.api import session_render_dict
 from imbue.mngr_usage.api import wait_for_usage
@@ -58,12 +57,6 @@ _NO_DATA_HINT = (
     "after that plugin was installed and (b) is still alive."
 )
 
-# How many characters of the session UUID to show in the human view.
-# Full UUIDs (~36 chars) dominate the line; first 8 disambiguate well
-# enough for the at-a-glance summary while keeping the line short. JSON
-# and format-template surfaces always carry the full UUID.
-_SESSION_ID_DISPLAY_PREFIX_LEN = 8
-
 
 class UsageCliOptions(CommonCliOptions, AgentFilterCliOptions):
     """Options for the `mngr usage` command.
@@ -73,10 +66,18 @@ class UsageCliOptions(CommonCliOptions, AgentFilterCliOptions):
     ``--exclude``, ``--local``, ``--running``, ``--project``, ``--label``,
     ...) from ``AgentFilterCliOptions`` so the same filtering vocabulary
     ``mngr list`` and ``mngr kanpan`` use applies here too.
+
+    ``--verbose`` controls logging level (BUILD/DEBUG/TRACE) and is
+    separate from ``--detail``, which controls the **display** breakdown:
+    without ``--detail`` the human and JSON outputs are summary-only
+    (aggregate cost + windows); with ``--detail`` they additionally
+    surface per-session records. Splitting the two avoids conflating
+    'log more' with 'show more'.
     """
 
     max_age: str | None
     since: str | None
+    detail: bool
     provider: tuple[str, ...]
 
 
@@ -159,38 +160,55 @@ def _format_human_line(window_label: str, window: WindowSnapshot, now: int) -> s
 
 
 @pure
-def _format_session_line(session: SessionCostRecord, now: int) -> str | None:
-    """Render the current session's cost line: ``session abc12345: $0.42 (2m ago)``.
+def _format_cost_line(
+    aggregate_cost: CostSnapshot,
+    session_count: int,
+    since_seconds: int,
+    latest_event_at: int | None,
+    now: int,
+) -> str | None:
+    """Render the single cost line under each source header.
 
-    Returns None when there's nothing useful to show (no total_cost_usd).
-    Truncates the session UUID to ``_SESSION_ID_DISPLAY_PREFIX_LEN`` chars
-    for visual compactness; the full UUID is still in JSON / format-template
-    surfaces.
+    Two shapes:
+    - One session: ``cost: $0.42 (2m ago)``. The aggregate is the only
+      session, so we show its cost with an age annotation from
+      ``latest_event_at``.
+    - Multiple sessions: ``cost: $5.43 across 4 sessions in last 24h``.
+      The age annotation would be ambiguous (which session?) so we drop
+      it in favor of the breakdown.
+
+    Returns None when the aggregate has no ``total_cost_usd`` (no usable
+    cost data) -- the caller skips the line entirely.
+    """
+    total = aggregate_cost.total_cost_usd
+    if total is None:
+        return None
+    if session_count <= 1 and latest_event_at is not None:
+        age_seconds = max(0, now - latest_event_at)
+        return f"cost: {_format_money(total)} ({_format_age_phrase(age_seconds)})"
+    return f"cost: {_format_money(total)} across {session_count} sessions in last {_format_duration(since_seconds)}"
+
+
+_SESSION_DETAIL_ID_PREFIX_LEN = 8
+
+
+@pure
+def _format_session_detail_line(session: SessionCostRecord, now: int) -> str | None:
+    """Render one indented per-session line for ``--detail`` view: ``  abc12345: $0.42 (2m ago)``.
+
+    Returns None when the session has no ``total_cost_usd`` (treat as no
+    data; the breakdown for this session is dropped from the display).
+    Session id is truncated to ``_SESSION_DETAIL_ID_PREFIX_LEN`` chars
+    for visual compactness; full UUID stays in JSON's ``sessions[]``.
     """
     cost_usd = session.cost.total_cost_usd
     if cost_usd is None:
         return None
     age_seconds = max(0, now - session.last_event_at)
     return (
-        f"session {session.session_id[:_SESSION_ID_DISPLAY_PREFIX_LEN]}: "
+        f"  {session.session_id[:_SESSION_DETAIL_ID_PREFIX_LEN]}: "
         f"{_format_money(cost_usd)} ({_format_age_phrase(age_seconds)})"
     )
-
-
-@pure
-def _format_total_line(aggregate_cost: CostSnapshot, session_count: int, since_seconds: int) -> str | None:
-    """Render the aggregate cost line: ``total: $5.43 across 4 sessions in last 24h``.
-
-    Returns None when the aggregate has no total_cost_usd (no usable cost
-    data anywhere). Callers should only emit this for snapshots with more
-    than one session; the single-session case is already covered by the
-    per-session line and the total would be a redundant restatement.
-    """
-    total = aggregate_cost.total_cost_usd
-    if total is None:
-        return None
-    session_word = "session" if session_count == 1 else "sessions"
-    return f"total: {_format_money(total)} across {session_count} {session_word} in last {_format_duration(since_seconds)}"
 
 
 @pure
@@ -253,9 +271,9 @@ class _UsageRenderModel(FrozenModel):
         return self.is_age_stale or self.has_past_reset
 
     @property
-    def current_session(self) -> SessionCostRecord | None:
-        """Most-recently-updated session, or None when sessions is empty."""
-        return self.sessions[0] if self.sessions else None
+    def latest_event_at(self) -> int | None:
+        """Timestamp of the most recent session's last event, or None when no sessions."""
+        return self.sessions[0].last_event_at if self.sessions else None
 
     @property
     def session_count(self) -> int:
@@ -285,17 +303,15 @@ def _build_render_model(snapshot: UsageSnapshot, max_age: int, now: int) -> _Usa
     )
 
 
-def _render_one_source_for_json(model: _UsageRenderModel, now: int) -> dict[str, Any]:
+def _render_one_source_for_json(model: _UsageRenderModel, now: int, detail: bool) -> dict[str, Any]:
     """JSON shape for a single source's snapshot.
 
-    The top-level ``cost`` is the aggregate across all sessions in the
-    recency window. The most recent session is repeated under
-    ``current_session`` (with full session-record fields) so callers can
-    distinguish "what's the current session's cost" from "what have I spent
-    in the last 24h". The full ``sessions`` array is included for callers
-    that want the full breakdown.
+    ``cost`` is the aggregate across all sessions in the recency window.
+    With ``detail=True`` the full per-session breakdown is included as
+    ``sessions[]`` (newest first); without ``detail`` the key is omitted
+    entirely so the default JSON stays small. ``session_count`` is always
+    present so consumers can tell how many sessions backed the aggregate.
     """
-    current_session = model.current_session
     out: dict[str, Any] = {
         "source": model.source_name,
         "updated_at": model.snapshot_updated_at,
@@ -303,33 +319,12 @@ def _render_one_source_for_json(model: _UsageRenderModel, now: int) -> dict[str,
         "since_seconds": model.since_seconds,
         "session_count": model.session_count,
         "cost": model.aggregate_cost.model_dump(),
-        "current_session": (
-            session_render_dict(current_session, now) if current_session is not None else empty_current_session_dict()
-        ),
-        "sessions": [session_render_dict(s, now) for s in model.sessions],
     }
+    if detail:
+        out["sessions"] = [session_render_dict(s, now) for s in model.sessions]
     for key, snap in model.windows.items():
         out[key] = window_render_dict(snap, now)
     return out
-
-
-def _flatten_current_session_for_template(session: SessionCostRecord | None, now: int) -> dict[str, str]:
-    """Flatten one session into ``current_session.*`` keys (empty strings when absent).
-
-    Keeping the same key set populated whether or not a session is present
-    lets format-template authors reference ``{current_session.cost.total_cost_usd}``
-    without a KeyError on cost-free snapshots.
-    """
-    cost_dump = (session.cost if session is not None else CostSnapshot()).model_dump()
-    flat: dict[str, str] = {
-        "current_session.session_id": session.session_id if session is not None else "",
-        "current_session.first_event_at": str(session.first_event_at) if session is not None else "",
-        "current_session.last_event_at": str(session.last_event_at) if session is not None else "",
-        "current_session.age_seconds": (str(max(0, now - session.last_event_at)) if session is not None else ""),
-    }
-    for cost_field, cost_value in cost_dump.items():
-        flat[f"current_session.cost.{cost_field}"] = _stringify_for_template(cost_value)
-    return flat
 
 
 def _flatten_primary_for_template(model: _UsageRenderModel, now: int) -> dict[str, str]:
@@ -342,9 +337,9 @@ def _flatten_primary_for_template(model: _UsageRenderModel, now: int) -> dict[st
     identifiers). Multi-source consumers should use ``--format json``.
 
     ``cost.*`` is the aggregate across the recency window (sum of each
-    field across sessions). ``current_session.*`` is the latest session.
-    Both surfaces are always populated (empty string when absent) so
-    referencing them never KeyErrors.
+    field across sessions). For per-session breakdown, use ``--format
+    json`` -- the format-template surface intentionally doesn't expose
+    list-indexed paths.
     """
     flat: dict[str, str] = {
         "source": model.source_name,
@@ -356,22 +351,30 @@ def _flatten_primary_for_template(model: _UsageRenderModel, now: int) -> dict[st
     }
     for cost_field, cost_value in model.aggregate_cost.model_dump().items():
         flat[f"cost.{cost_field}"] = _stringify_for_template(cost_value)
-    flat.update(_flatten_current_session_for_template(model.current_session, now))
     for key, snap in model.windows.items():
         for sub_key, value in _window_to_template_values(snap, now).items():
             flat[f"{key}.{sub_key}"] = value
     return flat
 
 
-def _write_source_section(model: _UsageRenderModel, now: int, header: str) -> bool:
-    """Render one source's section: header, session/total lines, window lines.
+def _write_source_section(model: _UsageRenderModel, now: int, header: str, detail: bool) -> bool:
+    """Render one source's section: header, single cost line, optional per-session breakdown, window lines.
 
-    Layout::
+    Default layout::
 
       [source]
-      session <id-prefix>: $X.YY (<age> ago)            current session, if any
-      total: $A.BB across N sessions in last <since>    only when N > 1
+      cost: $0.42 (2m ago)                              when N == 1
+      cost: $5.43 across N sessions in last <since>     when N > 1
       <window-label>: <pct>% used, <reset-phrase>       one per populated window
+
+    With ``detail=True`` and N > 1, indented per-session lines are inserted
+    between the cost line and the window lines (newest first, matching
+    ``sessions[]`` order). For N == 1 the cost line already names the only
+    session's reading so the breakdown is suppressed to avoid duplication.
+
+    The cost line is skipped when the aggregate has no ``total_cost_usd``
+    (i.e. no usable cost data anywhere). Per-session lines are skipped
+    individually when that session has no usable cost.
 
     Returns True if anything renderable was emitted -- this gates the
     catch-all "no usage data" hint and the per-source staleness warnings
@@ -380,17 +383,21 @@ def _write_source_section(model: _UsageRenderModel, now: int, header: str) -> bo
     """
     write_human_line(header)
     any_renderable = False
-    current_session = model.current_session
-    if current_session is not None:
-        session_line = _format_session_line(current_session, now)
-        if session_line is not None:
-            write_human_line(session_line)
-            any_renderable = True
-    if model.session_count > 1:
-        total_line = _format_total_line(model.aggregate_cost, model.session_count, model.since_seconds)
-        if total_line is not None:
-            write_human_line(total_line)
-            any_renderable = True
+    cost_line = _format_cost_line(
+        model.aggregate_cost,
+        model.session_count,
+        model.since_seconds,
+        model.latest_event_at,
+        now,
+    )
+    if cost_line is not None:
+        write_human_line(cost_line)
+        any_renderable = True
+    if detail and model.session_count > 1:
+        for session in model.sessions:
+            session_line = _format_session_detail_line(session, now)
+            if session_line is not None:
+                write_human_line(session_line)
     for key, snap in model.windows.items():
         if snap.used_percentage is None and snap.resets_at is None:
             continue
@@ -405,6 +412,7 @@ def _emit_output(
     format_template: str | None,
     now: int,
     since_seconds: int,
+    detail: bool,
 ) -> None:
     """Write output for zero or more sources, freshest-first.
 
@@ -412,8 +420,16 @@ def _emit_output(
     so it (a) lands on stderr and doesn't pollute machine-readable output,
     (b) matches the existing stale-cache warning's channel, and (c) carries
     actionable info regardless of which output format the caller chose.
-    Two no-data cases trigger it: zero sources (no events files anywhere)
-    and "every source's events lack used_percentage AND lack cost".
+
+    The hint fires for two distinct no-data conditions:
+    - Zero sources (no events files anywhere): fires under HUMAN and JSON/JSONL
+      only. Format-template returns before the hint and intentionally suppresses
+      it so a `--format '...'` consumer gets a single predictable stdout line
+      (with empty substitutions) and no stderr noise.
+    - At least one source exists but no source produced any renderable section
+      (no current-session line, no total line, no populated window line): fires
+      only under HUMAN, since the JSON/JSONL surfaces still emit a structured
+      "empty enough" payload that downstream consumers can detect themselves.
     """
     if format_template is not None:
         # Format templates always reference the primary (freshest) source's
@@ -446,7 +462,7 @@ def _emit_output(
             payload: dict[str, Any] = {
                 "now": now,
                 "since_seconds": since_seconds,
-                "sources": [_render_one_source_for_json(model, now) for _, model in snapshots_with_models],
+                "sources": [_render_one_source_for_json(model, now, detail) for _, model in snapshots_with_models],
             }
             emit_final_json(payload)
         case OutputFormat.HUMAN:
@@ -463,7 +479,7 @@ def _emit_output(
             for index, (_, model) in enumerate(snapshots_with_models):
                 if index > 0:
                     write_human_line("")
-                section_had_renderable = _write_source_section(model, now, f"[{model.source_name}]")
+                section_had_renderable = _write_source_section(model, now, f"[{model.source_name}]", detail)
                 any_renderable_anywhere = any_renderable_anywhere or section_had_renderable
                 if not section_had_renderable or model.snapshot_updated_at is None:
                     continue
@@ -544,7 +560,16 @@ def _reject_group_options_when_subcommand_invoked(ctx: click.Context) -> None:
     "--since",
     default=None,
     help="Recency window for per-session cost aggregation (e.g. '24h', '7d'). Sessions whose "
-    "last event is older are excluded from the rendered total. Default: from plugin config (24h).",
+    "last event is older are dropped from `sessions[]` and from the aggregate `cost.*` "
+    "computed off them. Default: from plugin config (24h).",
+)
+@click.option(
+    "--detail",
+    is_flag=True,
+    default=False,
+    help="Expand summary view: show per-session breakdown lines under each source's cost line "
+    "(human), and include the `sessions[]` array under each source (JSON). Default omits the "
+    "per-session breakdown for terseness; the aggregate cost line and window lines are unchanged.",
 )
 @add_agent_filter_options
 @optgroup.option(
@@ -560,9 +585,9 @@ def usage(ctx: click.Context, **kwargs: Any) -> None:
     Enumerates agents via ``list_agents`` (same machinery, filters, and speed
     profile as ``mngr list``), reads each agent's ``events/<source>/
     usage/events.jsonl`` via the events API (so remote agents work the
-    same as local), and renders one section per source: a current-session
-    cost line, an aggregate-total line (when there's more than one
-    recent session), and one line per populated rate-limit window.
+    same as local), and renders one section per source: an aggregate cost
+    line (plus per-session breakdown when ``--detail`` is passed) followed
+    by one line per populated rate-limit window.
 
     When invoked without a subcommand, prints the current snapshot. Use
     ``mngr usage wait`` to block until a CEL predicate matches.
@@ -608,6 +633,7 @@ def usage(ctx: click.Context, **kwargs: Any) -> None:
         output_opts.format_template,
         now,
         effective_since,
+        opts.detail,
     )
 
 
@@ -631,17 +657,19 @@ Per-source aggregation:
 - Cost is per-session and resets when a new session starts, so we keep one
   record per ``session_id`` and aggregate across sessions within the
   ``--since`` recency window (default 24h).
-- ``current_session`` is the most-recently-updated session in that window.""",
+- The JSON output's ``sessions[]`` array is ordered newest-first; consumers
+  that want a specific session's reading can index ``sessions[0]``.""",
     examples=(
         ("Show current usage", "mngr usage"),
         ("Local agents only", "mngr usage --local"),
         ("Specific providers", "mngr usage --provider local --provider modal"),
         ("Aggregate cost across the last week", "mngr usage --since 7d"),
         ("Treat the snapshot as stale after 60s (warning only)", "mngr usage --max-age 60"),
+        ("Per-session breakdown (human + JSON)", "mngr usage --detail"),
         ("Machine-readable output", "mngr usage --format json"),
         (
-            "Custom format template (aggregate cost + current session)",
-            "mngr usage --format '{cost.total_cost_usd} ({current_session.session_id})'",
+            "Custom format template (aggregate cost only)",
+            "mngr usage --format '{cost.total_cost_usd} across {session_count} sessions'",
         ),
     ),
 ).register()
@@ -705,8 +733,9 @@ class UsageWaitCliOptions(CommonCliOptions, AgentFilterCliOptions):
 @optgroup.option(
     "--since",
     default=None,
-    help="Recency window for per-session cost aggregation (e.g. '24h', '7d'). Affects "
-    "`cost.*` aggregate fields in the CEL context. Default: from plugin config (24h).",
+    help="Recency window for per-session cost aggregation (e.g. '24h', '7d'). Affects the "
+    "per-session surfaces in the CEL context: `cost.*` (aggregate across recent sessions), "
+    "`sessions[]`, and `session_count`. Default: from plugin config (24h).",
 )
 @add_agent_filter_options
 @optgroup.option(
@@ -851,7 +880,7 @@ def _output_wait_result(result: WaitForUsageResult, output_format: OutputFormat)
 CommandHelpMetadata(
     key="usage.wait",
     one_line_description="Block until a usage snapshot matches a CEL predicate",
-    synopsis="mngr usage wait --until CEL [--until CEL ...] [--timeout DURATION] [--interval DURATION]",
+    synopsis="mngr usage wait --until CEL [--until CEL ...] [--timeout DURATION] [--interval DURATION] [--since DURATION]",
     description="""Polls ``mngr usage`` snapshots until at least one source's CEL
 context satisfies every ``--until`` expression. Composable with shell:
 
@@ -874,13 +903,13 @@ Source-level fields:
 
 - ``cost.total_cost_usd`` / ``cost.total_duration_ms`` / ... : aggregate
   across the recency window (sum across all sessions in the last
-  ``--since`` duration).
-- ``current_session.session_id``: most recently-active session's UUID.
-- ``current_session.cost.total_cost_usd`` / ... : the current session's
-  cost reading (for "wait until *this session* crosses $5").
+  ``--since`` duration). When ``session_count == 1`` the aggregate equals
+  that one session's reading by design -- use ``--since`` to tighten if
+  you want a tighter view, or read ``sessions[0]`` for the explicit
+  per-session record.
 - ``session_count``: number of recent sessions contributing to the cost
   aggregate.
-- ``sessions``: full list of session-cost records in the recency window.
+- ``sessions``: list of session-cost records, newest-first.
 
 Exit codes:
   0 - A source matched all --until filters.
@@ -906,10 +935,6 @@ Exit codes:
         (
             "Wait until cumulative spend over the last 24h crosses $20",
             "mngr usage wait --until 'cost.total_cost_usd > 20.0'",
-        ),
-        (
-            "Wait until the current session crosses $5",
-            "mngr usage wait --until 'current_session.cost.total_cost_usd > 5.0'",
         ),
         (
             "Aggregate cost over the last week instead of 24h",

@@ -18,8 +18,10 @@ This package contains:
 
 Discovery is by path convention. The CLI walks
 `<host_dir>/agents/*/events/<source>/usage/events.jsonl` (the same shape
-`mngr transcript` uses for `events/<source>/common_transcript/...`), reads the
-last event from each file, and renders the freshest snapshot per `<source>`.
+`mngr transcript` uses for `events/<source>/common_transcript/...`), scans
+every event line, and aggregates per `<source>`: rate-limit windows
+collapse freshest-wins (the account-level counter), while cost is grouped
+per `session_id` and filtered to a recency window (`--since`, default 24h).
 The `<source>` segment is free-form -- whatever the writer plugin chose.
 
 When multiple writers contribute, each renders as its own `[source]` section in
@@ -27,10 +29,15 @@ human output and as an entry in the JSON `sources` array.
 
 ## Output formats
 
-- `mngr usage` (human, with stale warning when applicable)
-- `mngr usage --format json`
+- `mngr usage` (human summary: aggregate cost line + window lines)
+- `mngr usage --detail` (human + per-session breakdown lines)
+- `mngr usage --format json` (summary JSON: aggregate `cost`, `session_count`, windows)
+- `mngr usage --format json --detail` (JSON with `sessions[]` per source)
 - `mngr usage --format jsonl`
 - `mngr usage --format '5h:{five_hour.used_percentage}%/{seven_day.used_percentage}%'`
+
+The `--detail` flag is independent of `--verbose` (which controls log
+level). It toggles only the per-session breakdown surfaces.
 
 ## Waiting on a predicate
 
@@ -49,9 +56,14 @@ The CEL context per source mirrors one entry of `mngr usage --format json`'s
 reader-derived `seconds_until_reset`, `elapsed_seconds`, and
 `elapsed_percentage` (the last two require `window_seconds` from the
 writer; absent on variable-duration windows like Claude's overage).
-Source-level fields are exposed too: `session_id` (writer-supplied
-session UUID) and `cost.*` (e.g. `cost.total_cost_usd`), so predicates
-like `cost.total_cost_usd > 5.0` work the same as window predicates.
+Source-level fields are exposed too: `cost.*` is the aggregate across
+sessions in the recency window (e.g. `cost.total_cost_usd > 20.0` means
+'I've spent more than $20 across recent sessions'); `session_count`,
+`since_seconds`, and `sessions[]` (every session in the window,
+newest-first) are available as well. Use `--since` to tighten or widen
+the aggregation window from its default (24h). For a per-session
+predicate, index `sessions[]` directly (e.g. `sessions[0].cost.total_cost_usd
+> 5` for the most recent session).
 
 Exit codes mirror `mngr wait`: 0 matched, 1 error, 2 timeout. Default poll
 interval is 30s; use `--interval` for tighter cadence. To restrict matching
@@ -64,13 +76,18 @@ A writer plugin is responsible for producing `cost_snapshot` events at the
 conventional path. The minimal contract is just the JSONL line shape:
 
 ```jsonl
-{"source":"<your-source>/usage","type":"cost_snapshot","event_id":"evt-<hex>","timestamp":"<ISO 8601>","session_id":"<uuid|null>","cost":{"total_cost_usd":<float>},"rate_limits":{"<window-key>":{"used_percentage":<float>,"resets_at":<unix-ts>}}}
+{"source":"<your-source>/usage","type":"cost_snapshot","event_id":"evt-<hex>","timestamp":"<ISO 8601>","session_id":"<uuid>","cost":{"total_cost_usd":<float>},"rate_limits":{"<window-key>":{"used_percentage":<float>,"resets_at":<unix-ts>}}}
 ```
 
-The `session_id`, `cost`, and `rate_limits` fields are all individually
-optional; at least one must be present and non-null for the reader to keep
-the event. The `type` field is informational -- the reader doesn't validate
-it -- but `"cost_snapshot"` is the current convention.
+Every event must carry a `session_id` (non-empty string) plus at least one
+of `rate_limits` or `cost`. Events missing `session_id` are dropped with a
+WARNING log naming the source and event_id -- so if you're writing a usage
+plugin and don't see your data in `mngr usage`, check the log first. Any
+plausible statusline source has a session identifier handy, so this is
+rarely a constraint; if a future tool doesn't, synthesize a stable
+per-session id on the writer side. The `type` field is informational --
+the reader doesn't validate it -- but `"cost_snapshot"` is the current
+convention.
 
 Append one line per refresh to:
 
