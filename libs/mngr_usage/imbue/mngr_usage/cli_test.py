@@ -27,10 +27,13 @@ from imbue.mngr_usage.api import aggregate_events_to_snapshots
 from imbue.mngr_usage.api import parse_events_from_content
 from imbue.mngr_usage.cli import _build_render_model
 from imbue.mngr_usage.cli import _flatten_primary_for_template
+from imbue.mngr_usage.cli import _format_cost_line
 from imbue.mngr_usage.cli import _format_duration
 from imbue.mngr_usage.cli import _format_human_line
 from imbue.mngr_usage.cli import _format_reset_phrase
+from imbue.mngr_usage.cli import _format_session_detail_line
 from imbue.mngr_usage.cli import _parse_optional_duration
+from imbue.mngr_usage.cli import _session_mode_tag
 from imbue.mngr_usage.cli import usage
 from imbue.mngr_usage.data_types import CostMode
 from imbue.mngr_usage.data_types import CostSnapshot
@@ -117,6 +120,116 @@ def test_format_human_line_no_data_drops_reset_suffix() -> None:
     assert _format_human_line("5h", snap, now=1000) == "5h: no data"
 
 
+def test_format_cost_line_returns_none_when_aggregate_has_no_cost() -> None:
+    """Sessions exist but writer never emitted a USD cost field -> caller drops the line.
+
+    Real call sites guarantee ``session_count >= 1`` and a real
+    ``latest_event_at`` (gated in ``_write_source_section``); this test
+    pins the ``total_cost_usd is None`` early-return that fires when the
+    writer left out cost data despite having sessions of the mode.
+    """
+    assert (
+        _format_cost_line(
+            mode_label="api cost",
+            mode_suffix="",
+            aggregate_cost=CostSnapshot(),
+            session_count=1,
+            since_seconds=86400,
+            latest_event_at=2000,
+            now=2000,
+        )
+        is None
+    )
+
+
+def test_format_cost_line_single_session_shape_uses_age_phrase() -> None:
+    """One session in the aggregate -> render the age phrase (not the session count).
+
+    Both empty and non-empty ``mode_suffix`` are exercised here: subscription
+    appends ` (imputed)` after the label; api appends nothing.
+    """
+    sub_line = _format_cost_line(
+        mode_label="subscription cost",
+        mode_suffix=" (imputed)",
+        aggregate_cost=CostSnapshot(total_cost_usd=0.4275),
+        session_count=1,
+        since_seconds=86400,
+        latest_event_at=1880,
+        now=2000,
+    )
+    assert sub_line == "subscription cost (imputed): $0.43 (2m ago)"
+    api_line = _format_cost_line(
+        mode_label="api cost",
+        mode_suffix="",
+        aggregate_cost=CostSnapshot(total_cost_usd=1.23),
+        session_count=1,
+        since_seconds=86400,
+        latest_event_at=2000,
+        now=2000,
+    )
+    assert api_line == "api cost: $1.23 (just now)"
+
+
+def test_format_cost_line_multi_session_shape_uses_since_suffix() -> None:
+    """Multiple sessions -> render the session count + ``in last <since>`` suffix.
+
+    Drops the age annotation because it would be ambiguous (which session?).
+    """
+    line = _format_cost_line(
+        mode_label="api cost",
+        mode_suffix="",
+        aggregate_cost=CostSnapshot(total_cost_usd=5.43),
+        session_count=3,
+        since_seconds=86400,
+        latest_event_at=2000,
+        now=2000,
+    )
+    assert line == "api cost: $5.43 across 3 sessions in last 1d"
+
+
+def test_session_mode_tag_maps_each_variant() -> None:
+    """``_session_mode_tag`` exhaustively maps every ``CostMode`` to its
+    short ``--detail`` tag. The mapping is part of the user-visible contract:
+    ``SUBSCRIPTION`` -> ``"sub"``, ``API_KEY`` -> ``"api"``. Swapping or
+    dropping either entry would silently mis-label sessions in mixed-mode
+    breakdowns.
+    """
+    assert _session_mode_tag(CostMode.SUBSCRIPTION) == "sub"
+    assert _session_mode_tag(CostMode.API_KEY) == "api"
+
+
+def test_format_session_detail_line_returns_none_when_session_has_no_cost() -> None:
+    """A session with no usable cost reading drops out of the ``--detail``
+    breakdown -- the helper returns None so the caller skips writing the
+    line entirely (matching ``_format_cost_line``'s None-drop contract).
+    """
+    session = SessionCostRecord(
+        session_id="abcdef12-uuid-rest",
+        cost=CostSnapshot(),
+        cost_mode=CostMode.API_KEY,
+        first_event_at=1000,
+        last_event_at=1500,
+    )
+    assert _format_session_detail_line(session, now=2000) is None
+
+
+def test_format_session_detail_line_renders_tag_truncated_id_and_age() -> None:
+    """Rendered line matches the documented format:
+    ``  [<tag>] <8-char id prefix>: $X.YY (<age phrase>)``. Session id longer
+    than ``_SESSION_DETAIL_ID_PREFIX_LEN`` is truncated; the mode tag comes
+    from ``_session_mode_tag``; cost is two-decimal USD.
+    """
+    session = SessionCostRecord(
+        session_id="deadbeef-uuid-rest",
+        cost=CostSnapshot(total_cost_usd=0.42),
+        cost_mode=CostMode.SUBSCRIPTION,
+        first_event_at=1800,
+        last_event_at=1880,
+    )
+    line = _format_session_detail_line(session, now=2000)
+    assert line == "  [sub] deadbeef: $0.42 (2m ago)"
+
+
 # =============================================================================
 # Event reading + snapshot building
 # =============================================================================
@@ -171,7 +284,7 @@ def _cost_event(
 
 
 def test_aggregate_drops_source_with_no_renderable_content() -> None:
-    """A source whose events have no parseable timestamps yields no snapshot."""
+    """A source whose events have no timestamp field yields no snapshot."""
     events = [{"source": "claude/usage", "type": "cost_snapshot"}]
     snapshots = aggregate_events_to_snapshots({"claude": {"agent-x": events}}, since_seconds=86400, now=1_700_001_000)
     assert snapshots == []
@@ -869,6 +982,36 @@ def test_usage_command_no_data_when_no_events(
     assert "No usage data yet" in result.output
 
 
+def test_usage_command_format_template_with_no_events_emits_empty_stdout(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    cli_profile_dir: Path,
+) -> None:
+    """`mngr usage --format '<template>'` with no agents emits no substituted line.
+
+    The no-sources path under a format template returns without writing anything
+    to stdout (no synthesized empty-substituted line, no no-data warning),
+    letting a `--format '...'` consumer detect the no-data case by an empty
+    output. The substituted template (anchored on a unique sentinel) must not
+    appear, and the no-data warning must not fire either -- under format
+    templates we keep stderr quiet so machine consumers see a clean empty
+    stream.
+    """
+    result = cli_runner.invoke(
+        usage,
+        ["--format", "SENTINEL:{five_hour.used_percentage}"],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    # No substituted template line reached stdout (regression guard against
+    # the previously-synthesized empty render model).
+    assert "SENTINEL:" not in result.output
+    # And the no-data warning is suppressed under format templates so the
+    # caller's combined output is genuinely empty.
+    assert "No usage data yet" not in result.output
+
+
 @pytest.mark.tmux
 def test_usage_command_picks_freshest_across_agents(
     cli_runner: CliRunner,
@@ -1113,6 +1256,70 @@ def test_usage_wait_rejects_invalid_cel(
     # "Invalid include filter" message.
     assert result.exit_code != 0
     assert "Invalid" in result.output or "invalid" in result.output.lower()
+
+
+@pytest.mark.tmux
+def test_usage_wait_applies_since_to_cost_aggregate(
+    cli_runner: CliRunner,
+    plugin_manager: pluggy.PluginManager,
+    local_host: Host,
+    cli_test_agent: AgentInterface,
+    cli_profile_dir: Path,
+) -> None:
+    """`mngr usage wait --since` tightens the recency window applied to each
+    poll's cost aggregation, mirroring `mngr usage --since`. A predicate that
+    succeeds iff a stale high-cost session is dropped from `api_cost` proves
+    the flag reached `gather_usage_snapshots` (it would time out otherwise).
+    """
+    base = datetime.now(timezone.utc)
+    now_iso = base.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    stale_iso = (base - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-stale",
+            "timestamp": stale_iso,
+            "session_id": "wait-since-stale-session",
+            "cost": {"total_cost_usd": 99.0},
+        },
+    )
+    _plant_event_for_agent(
+        local_host,
+        cli_test_agent,
+        {
+            "source": "claude/usage",
+            "type": "cost_snapshot",
+            "event_id": "evt-fresh",
+            "timestamp": now_iso,
+            "session_id": "wait-since-fresh-session",
+            "cost": {"total_cost_usd": 0.50},
+        },
+    )
+    # With `--since 1h` only the fresh $0.50 session contributes to `api_cost`,
+    # so `api_cost.total_cost_usd < 1.0` matches on the first poll. Without
+    # `--since 1h` the default 24h window would include the stale $99 session
+    # and the predicate would be false.
+    result = cli_runner.invoke(
+        usage,
+        [
+            "wait",
+            "--until",
+            "api_cost.total_cost_usd < 1.0",
+            "--since",
+            "1h",
+            "--interval",
+            "1s",
+            "--timeout",
+            "5s",
+        ],
+        obj=plugin_manager,
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert "Matched on source" in result.output or "matched" in result.output.lower()
 
 
 @pytest.mark.tmux
@@ -1482,7 +1689,7 @@ def test_usage_command_detail_flag_emits_sub_tag_for_subscription_sessions(
 ) -> None:
     """``--detail`` per-session lines tag subscription sessions with ``[sub]``.
 
-    The ``_SESSION_MODE_TAGS`` mapping (``SUBSCRIPTION -> "sub"``,
+    The ``_session_mode_tag`` mapping (``SUBSCRIPTION -> "sub"``,
     ``API_KEY -> "api"``) is part of the user-visible contract: it's how
     users distinguish auth contexts in a mixed-mode breakdown. The
     api-tag side is covered elsewhere; this guards the subscription
