@@ -327,8 +327,9 @@ def _install_default_agent_type(
 
     Returns True if a default is set after this call (already-set or
     newly-set), False otherwise. With ``auto=True`` or no interactive
-    terminal, only prints status and the suggested ``mngr config set``
-    command -- never writes anything.
+    terminal, never writes anything: if a default is already set, only
+    prints the "already set" status; otherwise prints the suggested
+    ``mngr config set`` command and the available agent types.
     """
     current, available = status_fn()
 
@@ -571,7 +572,7 @@ already configured, so re-running this subcommand only prompts for the
 gaps.
 
 Currently this just covers the default agent type for `mngr create`.
-With an interactive terminal, presents a numbered picker of every
+With an interactive terminal, presents an interactive picker of every
 available agent type plus an option to keep no default; writes the
 selection to `[commands.create] type` in your user-scope settings.toml.
 

@@ -129,7 +129,7 @@ def _format_reset_phrase(resets_at: int, now: int) -> str:
 
 
 @pure
-def _format_money(value: float) -> str:
+def _format_usd(value: float) -> str:
     """Render a USD amount in a money-conventional way: ``$0.42``, ``$5.43``.
 
     Two decimals everywhere for visual stability; users who need more
@@ -168,20 +168,32 @@ def _format_cost_line(
     aggregate_cost: CostSnapshot,
     session_count: int,
     since_seconds: int,
-    latest_event_at: int | None,
+    latest_event_at: int,
     now: int,
 ) -> str | None:
     """Render one cost line under each source header for a single [[cost-mode]].
 
+    Caller contract: only invoke when there's at least one session of
+    this mode (``session_count >= 1``), so ``latest_event_at`` is always
+    a real timestamp -- the freshest session's last event for this mode.
+    ``UsageSnapshot`` enforces this pairing by construction (the
+    per-mode ``latest_*_event_at`` property is ``int | None`` and is
+    ``None`` iff the mode has zero sessions); callers in
+    ``_write_source_section`` gate on the timestamp being present.
+
     ``mode_label`` is the human-display tag for this mode's cost (e.g.
-    ``"subscription cost"`` or ``"api cost"``); ``mode_suffix`` is a
-    parenthetical (e.g. ``" (imputed)"``) appended only when the mode's
-    semantics deserve a callout. The combination yields lines like:
+    ``"subscription cost"`` or ``"api cost"``); ``mode_suffix`` is
+    appended verbatim to the label. Use ``""`` when the mode's semantics
+    don't need a callout (api cost), and a leading-space parenthetical
+    like ``" (imputed)"`` when they do (subscription cost). The
+    ``in last <since>`` suffix is rendered through ``_format_duration``
+    -- the default 24h plugin config thus prints ``in last 1d``. The
+    combination yields lines like:
 
       subscription cost (imputed): $0.42 (2m ago)            (N == 1)
-      subscription cost (imputed): $5.43 across 3 sessions in last 24h
+      subscription cost (imputed): $5.43 across 3 sessions in last 1d
       api cost: $0.42 (2m ago)
-      api cost: $5.43 across 3 sessions in last 24h
+      api cost: $5.43 across 3 sessions in last 1d
 
     Two shapes:
     - One session: ``... $0.42 (2m ago)``. The aggregate is the only
@@ -192,31 +204,38 @@ def _format_cost_line(
       it in favor of the breakdown.
 
     Returns None when this mode's aggregate has no ``total_cost_usd``
-    (no usable cost data in this mode for the window) -- the caller
-    skips the line entirely. Allows the human renderer to show only the
-    mode(s) that actually contributed.
+    (sessions exist but the writer never emitted a USD cost field) --
+    the caller skips the line entirely.
     """
     total = aggregate_cost.total_cost_usd
     if total is None:
         return None
     prefix = f"{mode_label}{mode_suffix}"
-    if session_count <= 1 and latest_event_at is not None:
+    if session_count == 1:
         age_seconds = max(0, now - latest_event_at)
-        return f"{prefix}: {_format_money(total)} ({_format_age_phrase(age_seconds)})"
-    return (
-        f"{prefix}: {_format_money(total)} across {session_count} sessions in last {_format_duration(since_seconds)}"
-    )
+        return f"{prefix}: {_format_usd(total)} ({_format_age_phrase(age_seconds)})"
+    return f"{prefix}: {_format_usd(total)} across {session_count} sessions in last {_format_duration(since_seconds)}"
 
 
 _SESSION_DETAIL_ID_PREFIX_LEN = 8
 
 
-_SESSION_MODE_TAGS: dict[CostMode, str] = {CostMode.SUBSCRIPTION: "sub", CostMode.API_KEY: "api"}
-"""Compact one-token mode tags for ``--detail`` per-session lines.
+@pure
+def _session_mode_tag(cost_mode: CostMode) -> str:
+    """Compact one-token tag for ``--detail`` per-session lines.
 
-Long-form labels live on the cost-line ("subscription cost (imputed)", "api cost"),
-so per-session lines just need a short tag that distinguishes them at a glance.
-"""
+    Long-form labels live on the cost-line ("subscription cost (imputed)",
+    "api cost"), so per-session lines just need a short tag that
+    distinguishes them at a glance. Exhaustive ``match`` so adding a new
+    ``CostMode`` variant is a static error rather than a runtime KeyError.
+    """
+    match cost_mode:
+        case CostMode.SUBSCRIPTION:
+            return "sub"
+        case CostMode.API_KEY:
+            return "api"
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 @pure
@@ -237,10 +256,10 @@ def _format_session_detail_line(session: SessionCostRecord, now: int) -> str | N
     if cost_usd is None:
         return None
     age_seconds = max(0, now - session.last_event_at)
-    tag = _SESSION_MODE_TAGS[session.cost_mode]
+    tag = _session_mode_tag(session.cost_mode)
     return (
         f"  [{tag}] {session.session_id[:_SESSION_DETAIL_ID_PREFIX_LEN]}: "
-        f"{_format_money(cost_usd)} ({_format_age_phrase(age_seconds)})"
+        f"{_format_usd(cost_usd)} ({_format_age_phrase(age_seconds)})"
     )
 
 
@@ -269,8 +288,9 @@ def _window_to_template_values(window: WindowSnapshot, now: int) -> dict[str, st
 def _stringify_for_template(value: Any) -> str:
     """Render a single CEL/JSON value as a string for format-template substitution.
 
-    Treats None as empty so a template like ``{cost.total_cost_usd}`` doesn't
-    render the literal ``None`` when the field is absent.
+    Treats None as empty so a template like ``{api_cost.total_cost_usd}``
+    doesn't render the literal ``None`` when the field is absent (e.g. for
+    a subscription-only user whose api_cost aggregate is all-None).
     """
     return "" if value is None else str(value)
 
@@ -477,30 +497,36 @@ def _write_source_section(model: _UsageRenderModel, now: int, header: str, detai
     any_renderable = False
     # Subscription line first (imputed cost is informational; rendering it
     # before real spend keeps the eye-line "more important info further down").
-    subscription_line = _format_cost_line(
-        mode_label="subscription cost",
-        mode_suffix=" (imputed)",
-        aggregate_cost=model.subscription_cost,
-        session_count=model.subscription_session_count,
-        since_seconds=model.since_seconds,
-        latest_event_at=model.latest_subscription_event_at,
-        now=now,
-    )
-    if subscription_line is not None:
-        write_human_line(subscription_line)
-        any_renderable = True
-    api_line = _format_cost_line(
-        mode_label="api cost",
-        mode_suffix="",
-        aggregate_cost=model.api_cost,
-        session_count=model.api_session_count,
-        since_seconds=model.since_seconds,
-        latest_event_at=model.latest_api_event_at,
-        now=now,
-    )
-    if api_line is not None:
-        write_human_line(api_line)
-        any_renderable = True
+    # Gate on the per-mode latest-event-at: it's None iff there are zero
+    # sessions of this mode, in which case there's nothing to format.
+    sub_latest = model.latest_subscription_event_at
+    if sub_latest is not None:
+        subscription_line = _format_cost_line(
+            mode_label="subscription cost",
+            mode_suffix=" (imputed)",
+            aggregate_cost=model.subscription_cost,
+            session_count=model.subscription_session_count,
+            since_seconds=model.since_seconds,
+            latest_event_at=sub_latest,
+            now=now,
+        )
+        if subscription_line is not None:
+            write_human_line(subscription_line)
+            any_renderable = True
+    api_latest = model.latest_api_event_at
+    if api_latest is not None:
+        api_line = _format_cost_line(
+            mode_label="api cost",
+            mode_suffix="",
+            aggregate_cost=model.api_cost,
+            session_count=model.api_session_count,
+            since_seconds=model.since_seconds,
+            latest_event_at=api_latest,
+            now=now,
+        )
+        if api_line is not None:
+            write_human_line(api_line)
+            any_renderable = True
     if detail and model.session_count > 1:
         for session in model.sessions:
             session_line = _format_session_detail_line(session, now)
@@ -531,9 +557,9 @@ def _emit_output(
 
     The hint fires for two distinct no-data conditions:
     - Zero sources (no events files anywhere): fires under HUMAN and JSON/JSONL
-      only. Format-template returns before the hint and intentionally suppresses
-      it so a `--format '...'` consumer gets a single predictable stdout line
-      (with empty substitutions) and no stderr noise.
+      only. Format-template returns before the hint and produces no stdout
+      output at all (and no stderr noise), letting a `--format '...'` consumer
+      detect the no-data case by an empty stdout.
     - At least one source exists but no source produced any renderable section
       (no cost line, no populated window line): fires only under HUMAN, since
       the JSON/JSONL surfaces still emit a structured "empty enough" payload
