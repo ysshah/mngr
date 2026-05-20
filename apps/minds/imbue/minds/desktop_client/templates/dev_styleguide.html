@@ -1,0 +1,251 @@
+{#
+  Dev styleguide: lightweight, server-rendered inventory of the design
+  tokens (parsed from /_static/tokens.css) plus a small catalog of UI
+  patterns. Mounted at /_dev/styleguide and gated on the
+  MINDS_DEV_TOOLS=1 env var so it never reaches production builds.
+#}
+{% extends 'base.html' %}
+{% import '_macros.html' as ui %}
+{% block title %}Minds dev styleguide{% endblock %}
+{% block body_class %}bg-zinc-50 text-zinc-900 font-sans antialiased{% endblock %}
+{% block content %}
+<div class="max-w-5xl mx-auto px-8 py-10">
+
+  <header class="mb-10">
+    <h1 class="text-2xl font-semibold text-zinc-900">Minds dev styleguide</h1>
+    <p class="text-sm text-zinc-500 mt-1">
+      Tokens parsed live from
+      <code class="text-zinc-700">apps/minds/imbue/minds/desktop_client/static/tokens.css</code>.
+      Gated on <code class="text-zinc-700">MINDS_DEV_TOOLS=1</code>.
+    </p>
+  </header>
+
+  {# ----- Tokens ------------------------------------------------------- #}
+  <section class="mb-12">
+    <h2 class="text-lg font-semibold text-zinc-900 mb-1">Tokens</h2>
+    <p class="text-xs text-zinc-500 mb-4">
+      Every CSS custom property declared on <code>:root</code>.
+    </p>
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+      {% for token in tokens %}
+        <div class="flex items-center gap-3 bg-white border border-zinc-200 rounded-lg p-3 shadow-sm">
+          {% if token.kind == 'color' %}
+            <div class="w-10 h-10 rounded-md border border-zinc-300 shrink-0"
+                 style="background: var({{ token.name }});"></div>
+          {% elif token.kind == 'shadow' %}
+            <div class="w-10 h-10 rounded-md bg-white shrink-0"
+                 style="box-shadow: var({{ token.name }});"></div>
+          {% elif token.kind == 'ring' %}
+            <div class="w-10 h-10 rounded-md bg-white shrink-0"
+                 style="box-shadow: var({{ token.name }});"></div>
+          {% else %}
+            <div class="w-10 h-10 rounded-md bg-zinc-100 border border-zinc-300 flex items-center justify-center text-[10px] text-zinc-500 shrink-0">
+              raw
+            </div>
+          {% endif %}
+          <div class="min-w-0 flex-1">
+            <div class="text-xs font-mono text-zinc-900 truncate">{{ token.name }}</div>
+            <div class="text-[11px] font-mono text-zinc-500 truncate">{{ token.value }}</div>
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  {# ----- Workspace accent picker ------------------------------------- #}
+  <section class="mb-12">
+    <h2 class="text-lg font-semibold text-zinc-900 mb-1">Workspace accent</h2>
+    <p class="text-xs text-zinc-500 mb-4">
+      Per-workspace identity color. Drag the hue slider; everything below
+      that uses <code>--workspace-accent</code> updates live.
+    </p>
+    <div class="bg-white border border-zinc-200 rounded-lg p-4 shadow-sm">
+      <div class="flex items-center gap-4">
+        <div id="styleguide-accent-swatch"
+             class="accent-swatch w-12 h-12 rounded-md border border-zinc-300 shrink-0"></div>
+        <div class="flex-1">
+          <label for="styleguide-accent-hue" class="block text-xs text-zinc-500 mb-1">
+            hue (0-360)
+          </label>
+          <input id="styleguide-accent-hue" type="range" min="0" max="360" value="230"
+                 class="w-full">
+        </div>
+        <code id="styleguide-accent-value" class="text-xs text-zinc-700"></code>
+      </div>
+    </div>
+  </section>
+
+  {# ----- Pattern catalog --------------------------------------------- #}
+  <section class="mb-12">
+    <h2 class="text-lg font-semibold text-zinc-900 mb-1">Patterns</h2>
+    <p class="text-xs text-zinc-500 mb-4">
+      Common chrome and workspace UI patterns. Source files linked under
+      each example.
+    </p>
+
+    {# Titlebar buttons #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Titlebar buttons</div>
+      <div class="rounded-lg overflow-hidden border border-zinc-200"
+           style="background: var(--bg-chrome);">
+        <div class="h-[38px] flex items-center px-2 gap-0.5"
+             style="border-bottom: 1px solid var(--border-chrome);">
+          <button class="bg-transparent border-none cursor-pointer w-8 h-7 flex items-center justify-center rounded hover:bg-white/5 active:bg-white/10"
+                  style="color: var(--text-chrome-muted);" title="Projects">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+          </button>
+          <button class="bg-transparent border-none cursor-pointer w-8 h-7 flex items-center justify-center rounded hover:bg-white/5 active:bg-white/10"
+                  style="color: var(--text-chrome-muted);" title="Home">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12L12 3l9 9"/><path d="M5 10v10a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V10"/></svg>
+          </button>
+          <button class="bg-transparent border-none cursor-pointer w-8 h-7 flex items-center justify-center rounded hover:bg-white/5 active:bg-white/10"
+                  style="color: var(--text-chrome-muted);" title="Back">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button class="bg-transparent border-none cursor-pointer w-8 h-7 flex items-center justify-center rounded hover:bg-white/5 active:bg-white/10"
+                  style="color: var(--text-chrome-muted);" title="Forward">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>
+          </button>
+          <div class="flex-1 flex items-center justify-center gap-2 px-2 min-w-0">
+            <span class="accent-swatch w-2.5 h-2.5 rounded-sm shrink-0"></span>
+            <span class="text-xs whitespace-nowrap overflow-hidden text-ellipsis"
+                  style="color: var(--text-chrome);">my-workspace</span>
+          </div>
+          <button class="bg-transparent border-none cursor-pointer w-8 h-7 flex items-center justify-center rounded hover:bg-white/5"
+                  style="color: var(--text-chrome-muted);" title="Requests">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">templates/chrome.html</div>
+    </div>
+
+    {# Sidebar items #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Sidebar items</div>
+      <div class="w-[260px] rounded-lg overflow-hidden border border-zinc-200"
+           style="background: var(--bg-chrome);">
+        <div class="py-2">
+          <div class="sidebar-item is-current px-4 py-2 text-sm cursor-pointer"
+               style="color: var(--text-chrome);">
+            current-workspace
+          </div>
+          <div class="sidebar-item px-4 py-2 text-sm cursor-pointer"
+               style="color: var(--text-chrome-muted);">
+            another-workspace
+          </div>
+          <div class="sidebar-item px-4 py-2 text-sm cursor-pointer"
+               style="color: var(--text-chrome-muted);">
+            third-one
+          </div>
+        </div>
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">tokens.css :: .sidebar-item</div>
+    </div>
+
+    {# Accent spine #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Accent spine</div>
+      <div class="relative bg-white border border-zinc-200 rounded-lg overflow-hidden h-20 flex items-center pl-6">
+        <div class="accent-spine absolute inset-0"></div>
+        <div class="text-sm text-zinc-700">Page with workspace accent stripe on the left edge.</div>
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">tokens.css :: .accent-spine::before</div>
+    </div>
+
+    {# Focus ring #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Focus ring</div>
+      <div class="bg-white border border-zinc-200 rounded-lg p-4">
+        <input type="text" placeholder="Click to focus"
+               class="w-full px-3 py-2.5 text-sm rounded-md border border-zinc-200 bg-white text-zinc-900 outline-none"
+               onfocus="this.style.boxShadow = 'var(--focus-ring)';"
+               onblur="this.style.boxShadow = '';">
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">tokens.css :: --focus-ring</div>
+    </div>
+
+    {# Shadow seam #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Shadow seam</div>
+      <div class="bg-zinc-50 p-6 rounded-lg">
+        <div class="bg-white rounded-md p-4 text-sm text-zinc-700"
+             style="box-shadow: var(--shadow-seam);">
+          Below the titlebar, separating chrome from workspace content.
+        </div>
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">tokens.css :: --shadow-seam</div>
+    </div>
+
+    {# Spinner #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Spinner</div>
+      <div class="bg-white border border-zinc-200 rounded-lg p-4 flex items-center gap-4">
+        {{ ui.spinner(size='sm') }}
+        {{ ui.spinner(size='md') }}
+        {{ ui.spinner(size='lg') }}
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">tokens.css :: .spinner + _macros.html :: spinner()</div>
+    </div>
+
+    {# Buttons #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Buttons</div>
+      <div class="bg-white border border-zinc-200 rounded-lg p-4 flex flex-wrap items-center gap-2">
+        {{ ui.btn_button('Primary', variant='primary') }}
+        {{ ui.btn_button('Secondary', variant='secondary') }}
+        {{ ui.btn_button('Danger', variant='danger') }}
+        {{ ui.btn_button('Success', variant='success') }}
+        {{ ui.btn_button('Ghost', variant='ghost') }}
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">_macros.html :: btn_button()</div>
+    </div>
+
+    {# Notices #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Notices</div>
+      <div class="bg-white border border-zinc-200 rounded-lg p-4">
+        {% call ui.notice(variant='info') %}Heads up: informational message.{% endcall %}
+        {% call ui.notice(variant='warn') %}Careful: something may need attention.{% endcall %}
+        {% call ui.notice(variant='success') %}All set: action completed.{% endcall %}
+        {% call ui.notice(variant='error') %}Failed: something went wrong.{% endcall %}
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">_macros.html :: notice()</div>
+    </div>
+
+    {# Badge #}
+    <div class="mb-6">
+      <div class="text-xs uppercase tracking-wide text-zinc-500 mb-2">Notification badge</div>
+      <div class="rounded-lg overflow-hidden border border-zinc-200"
+           style="background: var(--bg-chrome);">
+        <div class="h-[38px] flex items-center justify-end px-2">
+          <button class="relative bg-transparent border-none cursor-pointer w-8 h-7 flex items-center justify-center rounded hover:bg-white/5"
+                  style="color: var(--text-chrome-muted);" title="Requests">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span class="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-red-500"></span>
+          </button>
+        </div>
+      </div>
+      <div class="mt-1 text-[11px] text-zinc-500 font-mono">templates/chrome.html :: #requests-badge</div>
+    </div>
+
+  </section>
+
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  (function () {
+    var hue = document.getElementById('styleguide-accent-hue');
+    var swatch = document.getElementById('styleguide-accent-swatch');
+    var value = document.getElementById('styleguide-accent-value');
+    function apply() {
+      var color = 'oklch(65% 0.15 ' + hue.value + ')';
+      document.documentElement.style.setProperty('--workspace-accent', color);
+      value.textContent = color;
+    }
+    hue.addEventListener('input', apply);
+    apply();
+  })();
+</script>
+{% endblock %}

@@ -79,6 +79,7 @@ from imbue.minds.desktop_client.templates import render_auth_error_page
 from imbue.minds.desktop_client.templates import render_chrome_page
 from imbue.minds.desktop_client.templates import render_create_form
 from imbue.minds.desktop_client.templates import render_creating_page
+from imbue.minds.desktop_client.templates import render_dev_styleguide_page
 from imbue.minds.desktop_client.templates import render_destroying_page
 from imbue.minds.desktop_client.templates import render_landing_page
 from imbue.minds.desktop_client.templates import render_login_page
@@ -1248,6 +1249,18 @@ def _handle_chrome_sidebar(request: Request) -> Response:
     """Serve the standalone sidebar page for the Electron sidebar WebContentsView."""
     html = render_sidebar_page(mngr_forward_origin=_get_mngr_forward_origin(request))
     return HTMLResponse(content=html)
+
+
+def _handle_dev_styleguide(request: Request) -> Response:
+    """Serve the dev styleguide page.
+
+    Gated on ``MINDS_DEV_TOOLS=1`` so it never surfaces in production builds.
+    Returns 404 when the flag is absent so the route looks indistinguishable
+    from any other not-found path.
+    """
+    if os.environ.get("MINDS_DEV_TOOLS") != "1":
+        return Response(status_code=404)
+    return HTMLResponse(content=render_dev_styleguide_page())
 
 
 async def _handle_chrome_events(
@@ -2546,6 +2559,9 @@ def create_desktop_client(
     app.get("/_chrome")(_handle_chrome_page)
     app.get("/_chrome/sidebar")(_handle_chrome_sidebar)
     app.get("/_chrome/events")(_handle_chrome_events)
+
+    # Dev-only styleguide (gated on MINDS_DEV_TOOLS=1, 404 otherwise)
+    app.get("/_dev/styleguide")(_handle_dev_styleguide)
 
     # Register routes
     app.get("/welcome")(_handle_welcome_page)

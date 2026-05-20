@@ -1,9 +1,11 @@
 import pytest
 
 from imbue.imbue_common.ids import InvalidRandomIdError
+from imbue.minds.desktop_client.templates import _parse_root_tokens
 from imbue.minds.desktop_client.templates import render_auth_error_page
 from imbue.minds.desktop_client.templates import render_chrome_page
 from imbue.minds.desktop_client.templates import render_create_form
+from imbue.minds.desktop_client.templates import render_dev_styleguide_page
 from imbue.minds.desktop_client.templates import render_landing_page
 from imbue.minds.desktop_client.templates import render_login_page
 from imbue.minds.desktop_client.templates import render_login_redirect_page
@@ -252,3 +254,56 @@ def test_render_recovery_page_restarting_status() -> None:
         initial_status="restarting",
     )
     assert 'data-initial-status="restarting"' in html
+
+
+# -- Dev styleguide --
+
+
+def test_parse_root_tokens_extracts_declarations_in_order() -> None:
+    css = """
+    :root {
+      --first: #123456;
+      --second: rgba(0,0,0,0.5);
+      --third: 0 1px 2px rgba(0,0,0,0.1);
+    }
+    .other { color: red; }
+    """
+    tokens = _parse_root_tokens(css)
+    assert [t["name"] for t in tokens] == ["--first", "--second", "--third"]
+    assert tokens[0]["value"] == "#123456"
+    assert tokens[1]["value"] == "rgba(0,0,0,0.5)"
+    assert tokens[2]["value"] == "0 1px 2px rgba(0,0,0,0.1)"
+
+
+def test_parse_root_tokens_classifies_by_kind() -> None:
+    css = """
+    :root {
+      --bg-chrome: #18181b;
+      --link: oklch(65% 0.15 230);
+      --shadow-seam: 0 4px 10px -6px rgba(0,0,0,0.35);
+      --focus-ring: 0 0 0 3px rgba(37,99,235,0.18);
+      --misc: 1.5rem;
+    }
+    """
+    by_name = {t["name"]: t["kind"] for t in _parse_root_tokens(css)}
+    assert by_name["--bg-chrome"] == "color"
+    assert by_name["--link"] == "color"
+    assert by_name["--shadow-seam"] == "shadow"
+    assert by_name["--focus-ring"] == "ring"
+    assert by_name["--misc"] == "raw"
+
+
+def test_parse_root_tokens_handles_missing_root_block() -> None:
+    assert _parse_root_tokens(".only-other { color: red; }") == []
+
+
+def test_render_dev_styleguide_page_includes_known_tokens() -> None:
+    html = render_dev_styleguide_page()
+    # Tokens parsed from the real tokens.css show up by name.
+    assert "--bg-chrome" in html
+    assert "--shadow-seam" in html
+    assert "--focus-ring" in html
+    # Pattern catalog markers.
+    assert "styleguide-accent-hue" in html
+    assert "Patterns" in html
+    assert "Tokens" in html

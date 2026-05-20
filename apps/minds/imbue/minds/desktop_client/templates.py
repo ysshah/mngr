@@ -9,6 +9,7 @@ that we moved from inline strings to file-based templates.
 
 import hashlib
 import os
+import re
 from collections.abc import Mapping
 from collections.abc import Sequence
 from pathlib import Path
@@ -430,6 +431,67 @@ def render_workspace_settings(
         telegram_state=telegram_state,
         accent=workspace_accent(agent_id),
     )
+
+
+# -- Dev styleguide --
+
+_STATIC_DIR: Final[Path] = Path(__file__).resolve().parent / "static"
+_TOKENS_CSS_PATH: Final[Path] = _STATIC_DIR / "tokens.css"
+_ROOT_BLOCK_RE: Final[re.Pattern[str]] = re.compile(r":root\s*\{([^}]*)\}", re.DOTALL)
+_DECL_RE: Final[re.Pattern[str]] = re.compile(r"(--[\w-]+)\s*:\s*([^;]+);")
+
+
+def _classify_token(name: str, value: str) -> str:
+    """Bucket a CSS custom property for swatch rendering.
+
+    ``color`` -- background-color preview; ``shadow`` -- box-shadow preview;
+    ``ring`` -- focus-ring preview; ``raw`` -- anything else (rendered as text).
+    """
+    if "shadow" in name:
+        return "shadow"
+    if "ring" in name:
+        return "ring"
+    lowered = value.strip().lower()
+    if (
+        lowered.startswith("#")
+        or lowered.startswith("rgb")
+        or lowered.startswith("hsl")
+        or lowered.startswith("oklch")
+        or lowered.startswith("oklab")
+    ):
+        return "color"
+    return "raw"
+
+
+def _parse_root_tokens(css_text: str) -> list[dict[str, str]]:
+    """Extract CSS custom properties from the first ``:root { ... }`` block.
+
+    Returns a list of ``{name, value, kind}`` dicts in source order. Used by
+    the dev styleguide to render token swatches without duplicating the list
+    in Python -- ``tokens.css`` stays the single source of truth.
+    """
+    match = _ROOT_BLOCK_RE.search(css_text)
+    if not match:
+        return []
+    body = match.group(1)
+    tokens: list[dict[str, str]] = []
+    for decl in _DECL_RE.finditer(body):
+        name = decl.group(1).strip()
+        value = decl.group(2).strip()
+        tokens.append({"name": name, "value": value, "kind": _classify_token(name, value)})
+    return tokens
+
+
+def render_dev_styleguide_page() -> str:
+    """Render the dev-only styleguide page.
+
+    Parses ``static/tokens.css`` at render time so the page reflects the
+    current contents of the tokens file without needing a separate manifest
+    to be kept in sync. Not decorated ``@pure`` because it reads from disk.
+    """
+    css_text = _TOKENS_CSS_PATH.read_text(encoding="utf-8")
+    tokens = _parse_root_tokens(css_text)
+    return JINJA_ENV.get_template("dev_styleguide.html").render(tokens=tokens)
 
 
 @pure

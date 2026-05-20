@@ -311,9 +311,12 @@ minds-start agent_name="mindtest" branch="":
         export MINDS_WORKSPACE_BRANCH="$(git -C "$fct_wt" rev-parse --abbrev-ref HEAD)"
     fi
     export MINDS_WORKSPACE_NAME="{{agent_name}}"
+    # Expose dev-only routes (e.g. /_dev/styleguide). 404s without this set.
+    export MINDS_DEV_TOOLS=1
     echo "MINDS_WORKSPACE_GIT_URL=$MINDS_WORKSPACE_GIT_URL"
     echo "MINDS_WORKSPACE_NAME=$MINDS_WORKSPACE_NAME"
     echo "MINDS_WORKSPACE_BRANCH=$MINDS_WORKSPACE_BRANCH"
+    echo "MINDS_DEV_TOOLS=$MINDS_DEV_TOOLS"
     echo "$$" > "$pid_file"
     trap 'rm -f "$pid_file"' EXIT
     # Bail with a copy-pasteable install + build hint if the electron
